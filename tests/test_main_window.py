@@ -280,3 +280,23 @@ def test_a_copy_the_tester_started_is_not_taken_over(window, monkeypatch):
     wm.hwnd, wm.pid, wm._saved = 0x1234, 42, object()
     window._on_watchdog()
     assert searches == []
+    assert wm.pid is None  # Stop / "launch again" must not kill the tester's own copy
+
+
+def test_align_follows_dashboard_minimise_and_restore(window, monkeypatch):
+    from PyQt6.QtCore import QEvent
+
+    wm = window.window_manager
+    calls = []
+    wm.mode = "align"
+    monkeypatch.setattr(type(wm), "is_embedded", property(lambda self: True))
+    monkeypatch.setattr(wm, "set_minimised", lambda minimised: calls.append(("minimised", minimised)))
+    monkeypatch.setattr(wm, "fit_to_host", lambda: calls.append("fit"))
+    monkeypatch.setattr(wm, "raise_over_dashboard", lambda: calls.append("raise"))
+    monkeypatch.setattr(window, "isMinimized", lambda: True)
+    window.changeEvent(QEvent(QEvent.Type.WindowStateChange))
+    window._on_host_resized()  # a resize while minimised must not show the application again
+    assert calls == [("minimised", True)]
+    monkeypatch.setattr(window, "isMinimized", lambda: False)
+    window.changeEvent(QEvent(QEvent.Type.WindowStateChange))
+    assert calls[1:] == [("minimised", False), "fit", "raise"]

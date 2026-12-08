@@ -159,6 +159,17 @@ def main() -> int:
         wl, wt, _, _ = win32gui.GetWindowRect(hwnd)
         check("align: follows dashboard move", (wl, wt) == (x, y), f"{(wl, wt)} vs {(x, y)}")
         desktop_png("3_align")
+        window.showMinimized()
+        pump(app, 1.0)
+        check("align: minimised with the dashboard", bool(win32gui.IsIconic(hwnd)))
+        window.showNormal()
+        pump(app, 1.0)
+        x, y = win32gui.ClientToScreen(host, (0, 0))
+        wl, wt, wr, wb = win32gui.GetWindowRect(hwnd)
+        hl, ht, hr, hb = win32gui.GetClientRect(host)
+        check("align: restored over host with the dashboard",
+              not win32gui.IsIconic(hwnd) and (wl, wt, wr - wl, wb - wt) == (x, y, hr - hl, hb - ht),
+              f"{(wl, wt, wr - wl, wb - wt)} vs {(x, y, hr - hl, hb - ht)}")
 
         wm.release()
         pump(app, 0.5)

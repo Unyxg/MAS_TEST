@@ -142,6 +142,7 @@ class WindowManager:
         self.pid: Optional[int] = None
         self.run_as_label: str = ""
         self.hwnd: Optional[int] = None
+        self.window_pid: Optional[int] = None  # process that owns the window found (differs for a launcher stub)
         self.host_hwnd: Optional[int] = None
         self.mode: str = "reparent"
 
@@ -188,6 +189,7 @@ class WindowManager:
 
         self.exe_path = os.path.abspath(exe_path)
         self.hwnd = None
+        self.window_pid = None
         self._saved = None
         self._launch_time = time.time()
         self.process = run_as.launch(
@@ -228,12 +230,16 @@ class WindowManager:
         if self.pid is None:
             return pids
 
-        try:
-            root = psutil.Process(self.pid)
-            pids.add(root.pid)
-            pids.update(child.pid for child in root.children(recursive=True))
-        except psutil.Error:
-            pass
+        # The launched process, and the one that owned the window found (a launcher stub's real app).
+        for root_pid in dict.fromkeys(p for p in (self.pid, self.window_pid) if p):
+            try:
+                root = psutil.Process(root_pid)
+                if tree_only and root.create_time() < self._launch_time - 2:
+                    continue  # the PID was reused by an unrelated, older process
+                pids.add(root.pid)
+                pids.update(child.pid for child in root.children(recursive=True))
+            except psutil.Error:
+                pass
 
         if self.exe_path and not tree_only:
             image = os.path.basename(self.exe_path).lower()
@@ -281,6 +287,7 @@ class WindowManager:
                     continue
                 hwnd = self._best_window(self.candidate_pids(tree_only), title_contains) or hwnd
                 self.hwnd = hwnd
+                self.window_pid = win32process.GetWindowThreadProcessId(hwnd)[1]
                 log.info(
                     "Found window 0x%08X '%s' (PID %s)",
                     hwnd,
@@ -824,6 +831,8 @@ class WindowManager:
         saved = self._saved
         if win32gui.IsWindow(saved.hwnd):
             try:
+                if win32gui.IsIconic(saved.hwnd):  # minimised with the dashboard (align): un-minimise first
+                    win32gui.ShowWindow(saved.hwnd, win32con.SW_SHOWNOACTIVATE)
                 if self.mode == "reparent":
                     win32gui.SetParent(saved.hwnd, 0)
                 elif self.mode == "dock":
@@ -897,4 +906,5 @@ class WindowManager:
         self.forget()
         self.process = None
         self.pid = None
+        self.window_pid = None
         self.run_as_label = ""

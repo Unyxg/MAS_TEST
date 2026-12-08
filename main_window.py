@@ -900,9 +900,9 @@ class MainWindow(QMainWindow):
                 # of the process the dashboard started (never another copy the tester started).
                 log.info("Application window closed but the application is still running - looking for its next window")
                 self._start_window_search(on_error=self._on_refind_error, tree_only=True)
-            elif wm.is_running:
+            elif wm.launched_process_alive:  # e.g. a popped-out window closed: Stop must still work
                 log.info("Application window was closed (the application is still running)")
-            else:
+            else:  # whatever else runs under the same name (a copy the tester started) is not ours
                 log.info("Application window was closed")
                 wm.pid = None
             self._update_controls()

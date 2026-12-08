@@ -67,3 +67,59 @@ def test_settle_stops_when_cancelled(monkeypatch):
         wm._let_application_settle(cancel)
     assert time.monotonic() - started < 5
     assert len(calls) == 1  # the idle wait stops at the first 1 s slice, not after 60
+
+
+def _sleeper():
+    import subprocess
+    return subprocess.Popen(["sleep", "30"])
+
+
+def test_tree_only_ignores_another_copy_with_the_same_name():
+    ours, theirs = _sleeper(), None
+    try:
+        wm = WindowManager()
+        wm._launch_time = time.time() - 1
+        wm.pid, wm.exe_path = ours.pid, "/bin/sleep"
+        theirs = _sleeper()  # "a copy the tester started" after the launch
+        time.sleep(0.2)
+        assert {ours.pid, theirs.pid} <= wm.candidate_pids()
+        assert theirs.pid not in wm.candidate_pids(tree_only=True)
+        assert wm.launched_process_alive
+        ours.kill()
+        ours.wait()
+        assert wm.is_running and not wm.launched_process_alive
+    finally:
+        for proc in (ours, theirs):
+            if proc and proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+def test_the_window_owner_counts_for_a_launcher_stub():
+    stub, real = _sleeper(), _sleeper()
+    try:
+        wm = WindowManager()
+        wm._launch_time = time.time() - 1
+        wm.pid, wm.exe_path, wm.window_pid = stub.pid, "/bin/sleep", real.pid
+        stub.kill()
+        stub.wait()  # the stub started the real application and exited
+        assert real.pid in wm.candidate_pids(tree_only=True)
+        assert wm.launched_process_alive
+    finally:
+        for proc in (stub, real):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+def test_a_reused_pid_is_not_ours():
+    older = _sleeper()
+    try:
+        time.sleep(0.1)
+        wm = WindowManager()
+        wm._launch_time = time.time() + 5  # launched "after" this process was created
+        wm.pid, wm.exe_path = older.pid, "/bin/sleep"
+        assert wm.candidate_pids(tree_only=True) == set()
+    finally:
+        older.kill()
+        older.wait()
