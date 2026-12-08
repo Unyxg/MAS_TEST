@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import psutil
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -79,7 +80,8 @@ def test_tree_only_ignores_another_copy_with_the_same_name():
     try:
         wm = WindowManager()
         wm._launch_time = time.time() - 1
-        wm.pid, wm.exe_path = ours.pid, "/bin/sleep"
+        # The image name as the OS reports it ("sleep", or "sleep.exe" on Windows).
+        wm.pid, wm.exe_path = ours.pid, psutil.Process(ours.pid).name()
         theirs = _sleeper()  # "a copy the tester started" after the launch
         time.sleep(0.2)
         assert {ours.pid, theirs.pid} <= wm.candidate_pids()
