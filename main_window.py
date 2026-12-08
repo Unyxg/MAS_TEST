@@ -668,7 +668,7 @@ class MainWindow(QMainWindow):
         self._update_controls()
         self._start_window_search(on_error=self._on_find_error)
 
-    def _start_window_search(self, on_error: Callable[[str], None]) -> None:
+    def _start_window_search(self, on_error: Callable[[str], None], tree_only: bool = False) -> None:
         """Look for the application's main window on a worker thread, then embed it in the current mode."""
         self._find_cancel.set()  # an earlier search (e.g. for an application that has since died) must not embed
         self._find_cancel = threading.Event()
@@ -688,6 +688,7 @@ class MainWindow(QMainWindow):
             self.window_manager.find_window,
             title_contains=self.app_cfg.get("window_title_contains") or None,
             cancel=cancel,
+            tree_only=tree_only,
             on_success=found,
             on_error=lambda message: None if cancel.is_set() else on_error(message),
             on_finished=finished,
@@ -776,6 +777,8 @@ class MainWindow(QMainWindow):
                 mode=self.embed_mode,
                 owner_hwnd=int(self.winId()),
             )
+            if self.isMinimized() and self.embed_mode == "align":
+                self.window_manager.set_minimised(True)  # placed now, shown when the dashboard is restored
         except EmbedError as exc:
             self._show_error(str(exc))
         except Exception as exc:  # e.g. the window closed while it was being embedded
@@ -873,10 +876,11 @@ class MainWindow(QMainWindow):
         elif event.type() == QEvent.Type.WindowStateChange and wm.mode == "align" and wm.is_embedded:
             # An aligned application is an independent window: hide it with the dashboard, bring it back after.
             if self.isMinimized():
-                wm.set_visible(False)
+                wm.set_minimised(True)
             else:
-                wm.set_visible(True)
+                wm.set_minimised(False)
                 wm.fit_to_host()
+                wm.raise_over_dashboard()
 
     def _keep_dashboard_usable(self) -> None:
         if self.window_manager.keep_dashboard_enabled():
@@ -891,10 +895,13 @@ class MainWindow(QMainWindow):
         if wm.hwnd and not wm.window_exists() and not self._finding_window:
             was_placed = wm.is_placed  # a popped-out window is not followed: the tester took it out
             wm.forget()
-            if was_placed and wm.pid is not None and wm.is_running:
-                # E.g. a login form closed and the main form is still to come: follow the next window.
+            if was_placed and wm.launched_process_alive:
+                # E.g. a login form closed and the main form is still to come: follow the next window
+                # of the process the dashboard started (never another copy the tester started).
                 log.info("Application window closed but the application is still running - looking for its next window")
-                self._start_window_search(on_error=self._on_refind_error)
+                self._start_window_search(on_error=self._on_refind_error, tree_only=True)
+            elif wm.is_running:
+                log.info("Application window was closed (the application is still running)")
             else:
                 log.info("Application window was closed")
                 wm.pid = None
@@ -913,7 +920,7 @@ class MainWindow(QMainWindow):
     def _recording_awaits_save(self) -> bool:
         """The capture stopped by itself (maximum length) and what it recorded has not been saved yet."""
         return (not self._saving_recording and not self.recorder.is_recording
-                and self.rec_pill.isVisible() and self.rec_pill.property("kind") == "rec")
+                and not self.rec_pill.isHidden() and self.rec_pill.property("kind") == "rec")
 
     def _on_refind_error(self, message: str) -> None:
         log.info("No further application window: %s", message)
@@ -1132,8 +1139,10 @@ class MainWindow(QMainWindow):
         log.info("Added %d file(s) to run %s", len(report["attachments"]), report["run_id"])
 
     def toggle_recording(self) -> None:
-        if self.recorder.is_recording:
-            self.stop_recording()
+        if self._saving_recording:
+            return  # F9 while the last recording is still being written
+        if self.recorder.is_recording or self._recording_awaits_save():
+            self.stop_recording()  # (a capture that stopped at its maximum length is saved, not discarded)
             return
         self._refresh_capture_region()
         try:
@@ -1235,9 +1244,16 @@ class MainWindow(QMainWindow):
         client = self.ado_client
 
         def job() -> dict[str, Any]:
+            problem = None
             if save_recording is not None:
-                session.evidence.append(save_recording())  # must be in the session before it is uploaded
-            return client.record_execution(session, outcome, comment)
+                try:
+                    session.evidence.append(save_recording())  # must be in the session before it is uploaded
+                except Exception as exc:  # e.g. no frames captured: publish the result anyway
+                    problem = f"The recording could not be saved: {exc}"
+            report = client.record_execution(session, outcome, comment)
+            if problem:
+                report.setdefault("attachment_warnings", []).append(problem)
+            return report
 
         def finished() -> None:
             self._publishing = False
@@ -1432,7 +1448,8 @@ def install_excepthook() -> None:
         log.error("Unexpected error:\n%s", "".join(traceback.format_exception(exc_type, exc, tb)))
         frames = traceback.extract_tb(tb)
         where = (exc_type.__name__, frames[-1].filename, frames[-1].lineno or 0) if frames else (exc_type.__name__, "", 0)
-        if showing or where in shown or QApplication.instance() is None:
+        on_gui_thread = threading.current_thread() is threading.main_thread()
+        if showing or where in shown or not on_gui_thread or QApplication.instance() is None:
             return  # one message at a time, once per error; everything is in the log
         shown.add(where)
         showing = True

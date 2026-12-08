@@ -58,7 +58,7 @@ python main_window.py
 
 ## Workflow
 
-1. **Browse… → ▶ Launch.** The application's window is placed over the centre panel (see [Embedding modes](#embedding-modes-header-drop-down)). *Pop out* returns it to the desktop, and *Re-embed* brings it back. A slow application gets up to a minute to show its window. If its first window closes while the application keeps running (a login form, say), the dashboard follows the next one.
+1. **Browse… → ▶ Launch.** The application's window is placed over the centre panel (see [Embedding modes](#embedding-modes-header-drop-down)). *Pop out* returns it to the desktop, and *Re-embed* brings it back. A slow application gets up to a minute to show its window. If the placed window closes while the process the dashboard started keeps running (a login form, say), the dashboard follows that process's next window. It never takes over a copy you started yourself, or a window you popped out.
 2. In the **Test Explorer**, pick a plan and a suite, then click a test point. The test case's steps load into the **Test Runner**. Shared steps are expanded.
 3. For each step, click **✓** or **✗** (or press F5/F6). When you fail a step, you can type the actual result. Take a screenshot for the current step with **📷** or F7, and start or stop a recording with **● Record** or F9.
 4. When a step fails, click **🐞 Report bug for this step**. See [Reporting bugs](#reporting-bugs).
@@ -203,7 +203,7 @@ A program started by the dashboard inherits its account, elevation and **environ
 
 | Mode | How | Best for |
 |---|---|---|
-| **Align (keeps its own frame)** — default | Nothing about the window is changed: it keeps its frame, styles, owner and parent. It is only moved and sized over the centre panel, follows the dashboard when it moves, resizes or is minimised, and is brought back on top when the dashboard is activated. | **MAS**, and any app whose pages are built lazily (Options pages drew empty in the other modes). |
+| **Align (keeps its own frame)** — default | Nothing about the window is changed: it keeps its frame, styles, owner and parent. It is only moved and sized over the centre panel, follows the dashboard when it moves or resizes, is minimised and restored with it (its own dialogs too), and is brought back on top when the dashboard is activated. | **MAS**, and any app whose pages are built lazily (Options pages drew empty in the other modes). |
 | **Embed (SetParent)** | The window becomes a real child of the dashboard. | Classic Win32, WinForms, Delphi and VB6 apps. |
 | **Dock (overlay)** | A borderless window, *owned* by the dashboard, positioned exactly over the centre panel. | Apps that misbehave when re-parented: Chromium/Electron, some WPF, apps that lose their menu bar. |
 

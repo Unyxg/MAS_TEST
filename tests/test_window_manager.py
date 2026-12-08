@@ -49,7 +49,15 @@ def test_test_b_strips_the_frame(monkeypatch):
     assert fake.styles == [0x10000000]  # only WS_VISIBLE left
 
 
-def test_settle_stops_when_cancelled():
+def test_settle_stops_when_cancelled(monkeypatch):
+    calls = []
+
+    def wait_for_input_idle(handle, ms):
+        calls.append(ms)
+        return 258  # WAIT_TIMEOUT: still busy
+
+    monkeypatch.setattr(window_manager.ctypes, "windll",
+                        SimpleNamespace(user32=SimpleNamespace(WaitForInputIdle=wait_for_input_idle)), raising=False)
     wm = WindowManager(settle_seconds=30)
     wm.process = SimpleNamespace(handle=1)
     cancel = threading.Event()
@@ -58,3 +66,4 @@ def test_settle_stops_when_cancelled():
     with pytest.raises(EmbedError, match="cancelled"):
         wm._let_application_settle(cancel)
     assert time.monotonic() - started < 5
+    assert len(calls) == 1  # the idle wait stops at the first 1 s slice, not after 60

@@ -154,6 +154,11 @@ class WindowManager:
         return bool(self._live_processes())
 
     @property
+    def launched_process_alive(self) -> bool:
+        """The process the dashboard started (or one of its children) is still running."""
+        return bool(self.pid is not None and self.candidate_pids(tree_only=True) & {p.pid for p in self._live_processes()})
+
+    @property
     def is_placed(self) -> bool:
         """The window was put in the dashboard (and not popped out), whether or not it still exists."""
         return self._saved is not None
@@ -212,11 +217,11 @@ class WindowManager:
             )
         return True, ""
 
-    def candidate_pids(self) -> set[int]:
+    def candidate_pids(self, tree_only: bool = False) -> set[int]:
         """PIDs whose windows may belong to the launched app.
 
-        Includes the launched process, all of its descendants, and any process
-        with the same image name started since launch (covers launcher stubs
+        Includes the launched process, all of its descendants, and (unless ``tree_only``)
+        any process with the same image name started since launch (covers launcher stubs
         that spawn the real app and exit immediately).
         """
         pids: set[int] = set()
@@ -230,7 +235,7 @@ class WindowManager:
         except psutil.Error:
             pass
 
-        if self.exe_path:
+        if self.exe_path and not tree_only:
             image = os.path.basename(self.exe_path).lower()
             for proc in psutil.process_iter(["pid", "name", "create_time"]):
                 info = proc.info
@@ -248,8 +253,12 @@ class WindowManager:
         timeout: Optional[float] = None,
         title_contains: Optional[str] = None,
         cancel: Optional[threading.Event] = None,
+        tree_only: bool = False,
     ) -> int:
         """Poll ``EnumWindows`` until the app's main window appears; return its HWND.
+
+        ``tree_only``: only windows of the launched process and its children (not another
+        copy of the application the tester started).
 
         Blocking - call it from a worker thread, not the Qt GUI thread.
         """
@@ -261,7 +270,7 @@ class WindowManager:
         while time.monotonic() < deadline:
             if cancel is not None and cancel.is_set():
                 raise EmbedError("Window search cancelled.")
-            pids = self.candidate_pids()
+            pids = self.candidate_pids(tree_only)
             if not pids:
                 code = run_as.handle_exit_code(self.process.handle) if self.process else None
                 raise EmbedError(f"Target process exited before showing a window (exit code {code}).")
@@ -270,7 +279,7 @@ class WindowManager:
                 self._let_application_settle(cancel)
                 if not win32gui.IsWindow(hwnd):  # a splash screen closed while we waited: look again
                     continue
-                hwnd = self._best_window(self.candidate_pids(), title_contains) or hwnd
+                hwnd = self._best_window(self.candidate_pids(tree_only), title_contains) or hwnd
                 self.hwnd = hwnd
                 log.info(
                     "Found window 0x%08X '%s' (PID %s)",
@@ -774,10 +783,16 @@ class WindowManager:
             pass
         return changed
 
-    def set_visible(self, visible: bool) -> None:
-        """Hide/show a docked window (e.g. while the host frame is hidden)."""
+    def set_minimised(self, minimised: bool) -> None:
+        """Align mode: minimise/restore the application together with the dashboard.
+
+        Minimising (rather than hiding) also takes the application's own dialogs along, since
+        Windows hides owned windows while their owner is minimised. Nothing is activated."""
         if self.window_exists() and self._saved:
-            win32gui.ShowWindow(self.hwnd, win32con.SW_SHOWNOACTIVATE if visible else win32con.SW_HIDE)
+            try:
+                win32gui.ShowWindow(self.hwnd, win32con.SW_SHOWMINNOACTIVE if minimised else win32con.SW_SHOWNOACTIVATE)
+            except pywintypes.error as exc:
+                log.debug("set_minimised failed: %s", exc)
 
     def focus(self) -> None:
         """Give keyboard focus to the embedded window."""

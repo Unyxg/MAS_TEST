@@ -92,8 +92,9 @@ def test_republish_asks_first(window, monkeypatch):
     assert calls == []
 
 
-def test_auto_stopped_recording_is_saved_once(window, tmp_path, monkeypatch):
-    saved, state = [], {"recording": True}
+def _fake_recorder(window, tmp_path, monkeypatch, recording=True):
+    """Recorder whose state the test controls; returns (state, saved names)."""
+    saved, state = [], {"recording": recording}
     recorder = window.recorder
     monkeypatch.setattr(type(recorder), "is_recording", property(lambda self: state["recording"]))
     monkeypatch.setattr(type(recorder), "elapsed", property(lambda self: 1.0))
@@ -109,18 +110,65 @@ def test_auto_stopped_recording_is_saved_once(window, tmp_path, monkeypatch):
     monkeypatch.setattr(recorder, "stop_and_save_mp4", save)
     window.rec_pill.set_state("● REC 00:01", "rec")
     window.rec_pill.show()
+    return state, saved
+
+
+def test_watchdog_does_not_save_a_recording_publish_is_saving(window, tmp_path, monkeypatch):
+    state, saved = _fake_recorder(window, tmp_path, monkeypatch)
     window._on_session_loaded(_session(window))
     release, _ = _blocking_record_execution(window)
+    gate = threading.Event()
+    real_save = window.recorder.stop_and_save_gif
+
+    def slow_save(name=None):
+        gate.wait(5)  # the worker is still writing the file...
+        return real_save(name)
+
+    monkeypatch.setattr(window.recorder, "stop_and_save_gif", slow_save)
+    monkeypatch.setattr(window.recorder, "stop_and_save_mp4", slow_save)
     window.publish()  # auto_stop_on_publish defaults to true
-    deadline = time.monotonic() + 5
-    while not saved and time.monotonic() < deadline:
-        time.sleep(0.01)
-    for _ in range(3):
-        window._on_watchdog()  # the 500 ms watchdog runs while the publish is still in flight
+    window._on_watchdog()  # ...while the 500 ms watchdog runs: capture still "recording"
+    assert window.rec_pill.property("kind") != "rec"  # still shows "Saving…"
+    state["recording"] = False
+    window._on_watchdog()  # and again once the capture has stopped
+    gate.set()
     release.set()
     _wait(window)
     assert len(saved) == 1
     assert sum(1 for e in window.session.evidence if e.kind == "recording") == 1
+
+
+def test_publish_saves_a_recording_that_stopped_at_its_maximum_length(window, tmp_path, monkeypatch):
+    _, saved = _fake_recorder(window, tmp_path, monkeypatch, recording=False)  # stopped by itself
+    window._on_session_loaded(_session(window))
+    window.publish()
+    _wait(window)
+    assert len(saved) == 1
+    assert any(e.kind == "recording" for e in window.session.evidence)
+
+
+def test_f9_after_maximum_length_saves_instead_of_discarding(window, tmp_path, monkeypatch):
+    _, saved = _fake_recorder(window, tmp_path, monkeypatch, recording=False)
+    started = []
+    monkeypatch.setattr(window.recorder, "start", lambda: started.append(True))
+    window.toggle_recording()
+    _wait(window)
+    assert len(saved) == 1 and started == []
+
+
+def test_publish_goes_ahead_when_the_recording_cannot_be_saved(window, tmp_path, monkeypatch):
+    _fake_recorder(window, tmp_path, monkeypatch)
+
+    def no_frames(name=None):
+        raise RuntimeError("no frames captured")
+
+    monkeypatch.setattr(window.recorder, "stop_and_save_gif", no_frames)
+    monkeypatch.setattr(window.recorder, "stop_and_save_mp4", no_frames)
+    window._on_session_loaded(_session(window))
+    window.publish()
+    _wait(window)
+    assert window.session_published
+    assert "no frames captured" in window.publish_panel.status.text()
 
 
 def test_switching_to_a_troubleshooting_mode_while_embedded_releases(window, monkeypatch):
@@ -178,6 +226,24 @@ def test_publish_waits_for_a_recording_being_saved(window, monkeypatch):
     assert calls == [] and infos
 
 
+def test_errors_on_worker_threads_are_only_logged(monkeypatch):
+    shown = []
+    monkeypatch.setattr(QMessageBox, "critical", lambda *a, **k: shown.append(a))
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    main_window.install_excepthook()
+
+    def fail():
+        try:
+            raise ValueError("worker")
+        except ValueError:
+            sys.excepthook(*sys.exc_info())
+
+    thread = threading.Thread(target=fail)
+    thread.start()
+    thread.join()
+    assert shown == []
+
+
 def test_the_same_error_is_shown_once(monkeypatch):
     shown = []
     monkeypatch.setattr(QMessageBox, "critical", lambda *a, **k: shown.append(a))
@@ -194,11 +260,23 @@ def test_the_same_error_is_shown_once(monkeypatch):
 def test_a_popped_out_window_is_not_followed(window, monkeypatch):
     wm = window.window_manager
     searches = []
-    monkeypatch.setattr(window, "_start_window_search", lambda on_error: searches.append(on_error))
+    monkeypatch.setattr(window, "_start_window_search", lambda *a, **k: searches.append(k))
     monkeypatch.setattr(type(wm), "is_running", property(lambda self: True))
+    monkeypatch.setattr(type(wm), "launched_process_alive", property(lambda self: True))
     wm.hwnd, wm.pid = 0x1234, 42  # window_exists() is False off Windows: "the window closed"
     window._on_watchdog()
-    assert searches == [] and wm.pid is None
-    wm.hwnd, wm.pid, wm._saved = 0x1234, 42, object()  # placed in the dashboard when it closed
+    assert searches == [] and wm.pid == 42  # not followed, but still known to be running (Stop works)
+    wm.hwnd, wm._saved = 0x1234, object()  # placed in the dashboard when it closed
     window._on_watchdog()
     assert len(searches) == 1 and wm.pid == 42
+
+
+def test_a_copy_the_tester_started_is_not_taken_over(window, monkeypatch):
+    wm = window.window_manager
+    searches = []
+    monkeypatch.setattr(window, "_start_window_search", lambda *a, **k: searches.append(k))
+    monkeypatch.setattr(type(wm), "is_running", property(lambda self: True))  # the tester's own copy
+    monkeypatch.setattr(type(wm), "launched_process_alive", property(lambda self: False))
+    wm.hwnd, wm.pid, wm._saved = 0x1234, 42, object()
+    window._on_watchdog()
+    assert searches == []
