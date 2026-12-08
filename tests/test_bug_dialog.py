@@ -64,3 +64,32 @@ def test_unknown_field_in_error_is_explained(client, tmp_path):
     dialog = BugDialog(_report(), client.bug_metadata(), tmp_path)
     dialog.submission_failed(REAL_ERROR.replace("Created by Team", "Some Unknown Field"))
     assert "extra_fields" in dialog.message.text()
+
+
+def test_corrupt_draft_is_reported_not_raised(client, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QFileDialog
+
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json", encoding="utf-8")
+    dialog = BugDialog(_report(), client.bug_metadata(), tmp_path)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(bad), ""))
+    dialog.load_draft()
+    assert "could not be read" in dialog.message.text()
+
+
+def test_draft_from_another_version_loads(tmp_path):
+    path = _report().save_draft(tmp_path, "an error")
+    data = __import__("json").loads(path.read_text(encoding="utf-8"))
+    data["field_from_a_newer_version"] = 1
+    path.write_text(__import__("json").dumps(data), encoding="utf-8")
+    assert BugReport.load_draft(path).title == _report().title
+
+
+def test_form_cannot_be_closed_while_the_bug_is_being_created(client, tmp_path):
+    dialog = BugDialog(_report(), client.bug_metadata(), tmp_path)
+    dialog.show()
+    dialog.set_busy(True)
+    dialog.reject()  # Esc / title-bar X
+    assert dialog.isVisible()
+    dialog.submission_succeeded({"id": 1})
+    assert not dialog.isVisible() and dialog.created_bug == {"id": 1}

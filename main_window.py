@@ -17,9 +17,11 @@ Shortcuts: F5 pass step · F6 fail step · F7 screenshot · F9 record · Ctrl+B 
 from __future__ import annotations
 
 import argparse
+import html
 import logging
 import os
 import sys
+import threading
 import time
 import traceback
 from datetime import datetime
@@ -59,7 +61,7 @@ from system_info import collect_environment, get_file_version
 from theme import STYLESHEET
 from widgets import EvidencePanel, HostFrame, PublishPanel, RunAsDialog, StatusPill, StepRunner, TestExplorer
 import run_as
-from window_manager import IS_WINDOWS, EmbedError, WindowManager
+from window_manager import EMBED_MODES, IS_WINDOWS, EmbedError, WindowManager
 
 if IS_WINDOWS:
     import win32gui
@@ -220,6 +222,10 @@ class MainWindow(QMainWindow):
 
         self.session: Optional[TestSession] = None
         self.session_published = False
+        self._publishing = False  # a publish is in flight (guards Ctrl+Enter and the button)
+        self._saving_recording = False  # a recording is being written (guards the watchdog's auto-save)
+        self._find_cancel = threading.Event()  # set to stop a running window search
+        self._finding_window = False
         self.loose_evidence: list[EvidenceItem] = []  # captured before a test was selected
         self._recording_ref: tuple[Optional[int], Optional[str]] = (None, None)
 
@@ -424,8 +430,10 @@ class MainWindow(QMainWindow):
         configured = str(self.app_cfg.get("embed_mode", "align"))
         self.mode_combo.setCurrentIndex(max(0, self.mode_combo.findData(configured)))
         self.mode_combo.setToolTip(
-            "Embed: true child window (SetParent).\nDock: borderless window glued over the frame - "
-            "use for apps that misbehave when re-parented (Electron, some WPF)."
+            "Align (recommended): the application keeps its own window and frame; it is only placed over\n"
+            "the frame and follows the dashboard. Nothing about the window is changed.\n"
+            "Embed: true child window (SetParent).\nDock: borderless window glued over the frame.\n"
+            "Find window only / Test A-C / Launch only: troubleshooting modes."
         )
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         self.run_as_combo = QComboBox()
@@ -557,7 +565,7 @@ class MainWindow(QMainWindow):
         self.kill_btn.setEnabled(wm.pid is not None)
         self.host_frame.placeholder.setVisible(not embedded and not self.demo)
         has_session = self.session is not None
-        self.publish_panel.publish_btn.setEnabled(has_session and self.ado_client is not None)
+        self.publish_panel.publish_btn.setEnabled(has_session and self.ado_client is not None and not self._publishing)
         self.publish_panel.bug_btn.setEnabled(self.ado_client is not None)
         self.bug_btn.setEnabled(self.ado_client is not None)
         self.check_btn.setEnabled(self.ado_client is not None)
@@ -611,10 +619,14 @@ class MainWindow(QMainWindow):
             self.browse_executable()
             if not self.exe_path:
                 return
+        if not os.path.isfile(self.exe_path):
+            self._show_error(f"The application was not found:\n{self.exe_path}\n\nUse Browse… to select it.")
+            return
         if self.window_manager.pid is not None and self.window_manager.is_running:
             answer = QMessageBox.question(self, APP_NAME, "An application is already running. Stop it and launch again?")
             if answer != QMessageBox.StandardButton.Yes:
                 return
+            self._find_cancel.set()
             self.window_manager.terminate()
 
         mode = self.run_as_combo.currentData()
@@ -654,12 +666,34 @@ class MainWindow(QMainWindow):
             return
         self.launch_btn.setEnabled(False)
         self._update_controls()
+        self._start_window_search(on_error=self._on_find_error)
+
+    def _start_window_search(self, on_error: Callable[[str], None]) -> None:
+        """Look for the application's main window on a worker thread, then embed it in the current mode."""
+        self._find_cancel = threading.Event()  # a fresh event: an earlier search may still be winding down
+        cancel = self._find_cancel
+        self._finding_window = True
+
+        def finished() -> None:
+            if cancel is self._find_cancel:
+                self._finding_window = False
+            self._update_controls()
+
+        def found(hwnd: int) -> None:
+            if not cancel.is_set():  # Stop / a new launch while the window was being looked for
+                self._embed_window(hwnd)
+
         self._run_task(
             self.window_manager.find_window,
             title_contains=self.app_cfg.get("window_title_contains") or None,
-            on_success=self._embed_window,
-            on_finished=self._update_controls,
+            cancel=cancel,
+            on_success=found,
+            on_error=lambda message: None if cancel.is_set() else on_error(message),
+            on_finished=finished,
         )
+
+    def _on_find_error(self, message: str) -> None:
+        self._show_error(message)
 
     def _ask_elevation(self) -> Optional[str]:
         box = QMessageBox(self)
@@ -723,8 +757,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Experiment applied - {note}")
             self._update_controls()
             return
-        if self.embed_mode == "find":  # diagnostic: found the window, leave it exactly as it is
-            self.statusBar().showMessage("Found the window - leaving it untouched (Find window only)")
+        if self.embed_mode not in EMBED_MODES:  # "find" / "none" diagnostics: leave the window exactly as it is
+            self.statusBar().showMessage("Found the window - leaving it untouched")
             self._update_controls()
             return
         allowed, reason = self.window_manager.can_embed()
@@ -743,6 +777,9 @@ class MainWindow(QMainWindow):
             )
         except EmbedError as exc:
             self._show_error(str(exc))
+        except Exception as exc:  # e.g. the window closed while it was being embedded
+            log.debug(traceback.format_exc())
+            self._show_error(f"Could not place the application window: {exc}")
         self._update_controls()
 
     def diagnose_window(self) -> None:
@@ -803,10 +840,17 @@ class MainWindow(QMainWindow):
         self._update_controls()
 
     def _on_mode_changed(self) -> None:
-        if self.window_manager.is_embedded:
+        if not self.window_manager.is_embedded:
+            return
+        if self.embed_mode in EMBED_MODES:
             self._embed_window()  # re-embed in the new mode
+        else:  # a troubleshooting mode: give the window back untouched
+            self.window_manager.release()
+            self.statusBar().showMessage("Window released - the selected mode leaves it as it is")
+            self._update_controls()
 
     def terminate_app(self) -> None:
+        self._find_cancel.set()
         self.window_manager.terminate()
         self._update_controls()
 
@@ -821,8 +865,16 @@ class MainWindow(QMainWindow):
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
+        wm = self.window_manager
         if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
-            self.window_manager.raise_over_dashboard()
+            wm.raise_over_dashboard()
+        elif event.type() == QEvent.Type.WindowStateChange and wm.mode == "align" and wm.is_embedded:
+            # An aligned application is an independent window: hide it with the dashboard, bring it back after.
+            if self.isMinimized():
+                wm.set_visible(False)
+            else:
+                wm.set_visible(True)
+                wm.fit_to_host()
 
     def _keep_dashboard_usable(self) -> None:
         if self.window_manager.keep_dashboard_enabled():
@@ -830,16 +882,23 @@ class MainWindow(QMainWindow):
             if now - self._modal_logged_at > 10:
                 self._modal_logged_at = now
                 log.info("The application opened a modal popup - keeping the dashboard usable "
-                         "(if popups still misbehave, choose 'Dock (overlay)' in the header).")
+                         "(if popups still misbehave, choose 'Align' in the header).")
 
     def _on_watchdog(self) -> None:
         wm = self.window_manager
-        if wm.hwnd and not wm.window_exists():
-            log.info("Application window was closed")
+        if wm.hwnd and not wm.window_exists() and not self._finding_window:
             wm.forget()
-            wm.pid = None
+            if wm.pid is not None and wm.is_running:
+                # E.g. a login form closed and the main form is still to come: follow the next window.
+                log.info("Application window closed but the application is still running - looking for its next window")
+                self._start_window_search(on_error=self._on_refind_error)
+            else:
+                log.info("Application window was closed")
+                wm.pid = None
             self._update_controls()
-        if self.recorder.is_recording:
+        if self._saving_recording:
+            pass  # being written; don't save it a second time
+        elif self.recorder.is_recording:
             text = f"{int(self.recorder.elapsed // 60):02d}:{int(self.recorder.elapsed % 60):02d}"
             self.rec_pill.set_state(f"● REC {text}", "rec")
             self.rec_pill.show()
@@ -847,6 +906,12 @@ class MainWindow(QMainWindow):
         elif self.rec_pill.isVisible() and self.rec_pill.property("kind") == "rec":
             # Capture stopped by itself (max length reached) - save what we have.
             self.stop_recording()
+
+    def _on_refind_error(self, message: str) -> None:
+        log.info("No further application window: %s", message)
+        if not self.window_manager.is_running:
+            self.window_manager.pid = None
+        self._update_controls()
 
     # ===================================================== ADO: browse
     def load_plans(self) -> None:
@@ -1073,23 +1138,38 @@ class MainWindow(QMainWindow):
         self._recording_ref = self._step_ref(self.runner.current) if linked else (None, None)
         self.evidence_panel.set_recording(True, "00:00")
 
-    def _save_recording(self) -> EvidenceItem:
-        name = self._evidence_name("recording")
-        if self.evidence_panel.format_combo.currentText() == "MP4":
-            path = self.recorder.stop_and_save_mp4(name)
-        else:
-            path = self.recorder.stop_and_save_gif(name)
-        number, action_path = self._recording_ref
-        return EvidenceItem(path, "recording", number, action_path)
+    def _begin_saving_recording(self) -> Callable[[], EvidenceItem]:
+        """Mark the recording as being saved (GUI thread) and return the worker-thread job that writes it.
 
-    def stop_recording(self) -> None:
+        Everything read from widgets / the session is captured here, not on the worker thread."""
+        self._saving_recording = True
         self.evidence_panel.record_btn.setEnabled(False)
         self.evidence_panel.set_recording(False)
         self.rec_pill.set_state("Saving…", "warn")
+        self.rec_pill.show()
+        mp4 = self.evidence_panel.format_combo.currentText() == "MP4"
+        name = self._evidence_name("recording")
+        number, action_path = self._recording_ref
+        recorder = self.recorder
+
+        def save() -> EvidenceItem:
+            path = recorder.stop_and_save_mp4(name) if mp4 else recorder.stop_and_save_gif(name)
+            return EvidenceItem(path, "recording", number, action_path)
+
+        return save
+
+    def _end_saving_recording(self) -> None:
+        self._saving_recording = False
+        self.evidence_panel.record_btn.setEnabled(True)
+        self.rec_pill.hide()
+
+    def stop_recording(self) -> None:
+        if self._saving_recording:
+            return
         self._run_task(
-            self._save_recording,
+            self._begin_saving_recording(),
             on_success=self._add_evidence,
-            on_finished=lambda: (self.evidence_panel.record_btn.setEnabled(True), self.rec_pill.hide()),
+            on_finished=self._end_saving_recording,
         )
 
     def open_evidence_folder(self) -> None:
@@ -1098,9 +1178,15 @@ class MainWindow(QMainWindow):
 
     # ===================================================== publish
     def publish(self) -> None:
-        if self.session is None or self.ado_client is None:
+        if self.session is None or self.ado_client is None or self._publishing:
             return
         session = self.session
+        if self.session_published:
+            answer = QMessageBox.question(
+                self, APP_NAME, "This test has already been published. Publish it again as a new run?"
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
         suggested = session.suggested_outcome()
         outcome = self.publish_panel.chosen_outcome(suggested)
         if outcome is None:
@@ -1132,24 +1218,37 @@ class MainWindow(QMainWindow):
         comment = self.publish_panel.comment_edit.toPlainText().strip() or None
         stop_recording = self.recorder.is_recording and bool(self.ev_cfg.get("auto_stop_on_publish", True))
 
-        def job() -> dict[str, Any]:
-            if stop_recording:
-                session.evidence.append(self._save_recording())
-            return self.ado_client.record_execution(session, outcome, comment)
+        save_recording = self._begin_saving_recording() if stop_recording and not self._saving_recording else None
+        client = self.ado_client
 
+        def job() -> dict[str, Any]:
+            if save_recording is not None:
+                session.evidence.append(save_recording())  # must be in the session before it is uploaded
+            return client.record_execution(session, outcome, comment)
+
+        def finished() -> None:
+            self._publishing = False
+            if save_recording is not None:
+                self._end_saving_recording()
+            self._refresh_session_views()
+
+        self._publishing = True
         self.publish_panel.publish_btn.setEnabled(False)
-        self.publish_panel.status.setText(f"Publishing <b>{outcome}</b>…")
+        self.publish_panel.status.setText(f"Publishing <b>{html.escape(outcome)}</b>…")
         self._run_task(
             job,
-            on_success=self._on_published,
+            on_success=lambda report: self._on_published(session, report),
             on_error=self._on_publish_error,
-            on_finished=self._refresh_session_views,
+            on_finished=finished,
         )
 
-    def _on_published(self, report: dict[str, Any]) -> None:
+    def _on_published(self, session: TestSession, report: dict[str, Any]) -> None:
+        self.explorer.set_point_outcome(session.point.id, report["outcome"])
+        if session is not self.session:  # another test was opened while this one was being published
+            log.info("Published %s for TC %s (run %s)", report["outcome"], session.point.test_case_id, report["run_id"])
+            self.statusBar().showMessage(f"TC {session.point.test_case_id} published as {report['outcome']} (run {report['run_id']})")
+            return
         self.session_published = True
-        if self.session:
-            self.explorer.set_point_outcome(self.session.point.id, report["outcome"])
         lines = [f"✔ <b>{report['outcome']}</b> published → <a style='color:#79b0ff' href='{report['url']}'>run #{report['run_id']}</a>"]
         for entry in report["attachments"]:
             lines.append(f"&nbsp;&nbsp;📎 {entry}")
@@ -1161,7 +1260,7 @@ class MainWindow(QMainWindow):
         log.info("Published %s (run %s, result %s)", report["outcome"], report["run_id"], report["result_id"])
 
     def _on_publish_error(self, message: str) -> None:
-        self.publish_panel.status.setText(f"<span style='color:#ff7b72'>✖ {message}</span>")
+        self.publish_panel.status.setText(f"<span style='color:#ff7b72'>✖ {html.escape(message)}</span>")
         self._show_error(message)
 
     # ===================================================== bugs
@@ -1253,7 +1352,7 @@ class MainWindow(QMainWindow):
         box.setWindowTitle(APP_NAME)
         box.setTextFormat(Qt.TextFormat.RichText)
         box.setText(
-            f"🐞 <b>Bug #{bug['id']}</b> created{linked}.<br><a style='color:#79b0ff' href='{bug['url']}'>{bug['title']}</a>"
+            f"🐞 <b>Bug #{bug['id']}</b> created{linked}.<br><a style='color:#79b0ff' href='{html.escape(str(bug['url']), quote=True)}'>{html.escape(str(bug['title']))}</a>"
             f"<br>{len(bug.get('attachments', []))} attachment(s) uploaded.{skipped}"
         )
         box.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
@@ -1269,7 +1368,7 @@ class MainWindow(QMainWindow):
             ok = all(passed for _, passed, _ in checks)
             self.ado_pill.set_state("ADO: ready" if ok else "ADO: problems", "ok" if ok else "err")
             rows = "".join(
-                f"<tr><td>{'✅' if passed else '❌'}</td><td><b>{name}</b></td><td>{detail}</td></tr>" for name, passed, detail in checks
+                f"<tr><td>{'✅' if passed else '❌'}</td><td><b>{html.escape(name)}</b></td><td>{detail if passed else html.escape(str(detail)).replace(chr(10), '<br>')}</td></tr>" for name, passed, detail in checks
             )
             box = QMessageBox(self)
             box.setWindowTitle("Azure DevOps check")
@@ -1291,6 +1390,7 @@ class MainWindow(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
+        self._find_cancel.set()
         self._region_timer.stop()
         self._watchdog.stop()
         self._guard_timer.stop()
@@ -1303,6 +1403,34 @@ class MainWindow(QMainWindow):
         self.pool.waitForDone(5000)
         logging.getLogger().removeHandler(self._log_handler)
         super().closeEvent(event)
+
+
+def install_excepthook() -> None:
+    """Report unexpected errors instead of dying: without ``sys.excepthook`` PyQt6 aborts the whole
+    application when a slot raises (unpublished results, the recording and the window layout are lost)."""
+    showing = False
+
+    def hook(exc_type: type[BaseException], exc: BaseException, tb: Any) -> None:
+        nonlocal showing
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc, tb)
+            return
+        log.error("Unexpected error:\n%s", "".join(traceback.format_exception(exc_type, exc, tb)))
+        if showing or QApplication.instance() is None:
+            return  # one message at a time; the rest are in the log
+        showing = True
+        try:
+            QMessageBox.critical(
+                None, APP_NAME,
+                f"Unexpected error: {exc_type.__name__}: {exc}\n\nThe dashboard keeps running. "
+                "Details are in the log (Ctrl+L).",
+            )
+        except Exception:
+            pass
+        finally:
+            showing = False
+
+    sys.excepthook = hook
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -1320,6 +1448,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     app = QApplication([sys.argv[0], *qt_args])
     app.setApplicationName(APP_NAME)
+    install_excepthook()
 
     client = None
     if args.demo:

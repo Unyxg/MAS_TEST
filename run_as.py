@@ -27,7 +27,7 @@ import logging
 import os
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
 IS_WINDOWS = sys.platform == "win32"
@@ -42,7 +42,7 @@ _CRED_PREFIX = "MAS-QA-Bridge:"
 @dataclass
 class Credentials:
     username: str  # "user", "DOMAIN\\user" or "user@domain"
-    password: str
+    password: str = field(repr=False)  # never shown in logs or tracebacks
     domain: str = ""
 
     @classmethod
@@ -64,7 +64,7 @@ class Credentials:
 @dataclass
 class LaunchedProcess:
     pid: int
-    handle: object  # PyHANDLE with PROCESS_ALL_ACCESS (or a Popen object)
+    handle: object  # PyHANDLE (full access, or limited for a detached launch), a Popen object, or None
     run_as_label: str
 
 
@@ -132,6 +132,7 @@ def process_account(pid: int) -> Optional[str]:
 _DROP_NAMES = {"QT_PLUGIN_PATH", "QML2_IMPORT_PATH", "QML_IMPORT_PATH", "PYTHONHOME", "PYTHONPATH", "PYTHONNOUSERSITE",
                "ADO_PAT"}  # ADO_PAT: the application under test has no business seeing the access token
 _DROP_PREFIXES = ("_PYI", "_MEI", "DLIB_", "QT_QPA_", "QT_QUICK_")
+_SECRET_NAMES = ("ADO_PAT",)  # removed even when app.environment.clean is false
 
 
 def _own_dirs() -> list[str]:
@@ -148,16 +149,20 @@ def clean_environment(
     remove: Sequence[str] = (),
     set_vars: Optional[dict[str, str]] = None,
     own_dirs: Optional[Sequence[str]] = None,
+    drop_runtime: bool = True,
 ) -> tuple[dict[str, str], list[str]]:
     """The environment to give the application under test, and the names that were removed.
 
     Removes the dashboard-runtime variables listed above, any variable whose value points into the
     dashboard's own folder, and PATH entries inside that folder; then applies ``remove`` (extra names,
     ``*`` wildcard at the end allowed) and ``set_vars`` from config.yaml.
+    With ``drop_runtime=False`` only the ``remove`` names (and the access token) are dropped.
     """
     env = dict(os.environ if env is None else env)
     own = [os.path.normcase(d) for d in (_own_dirs() if own_dirs is None else own_dirs)]
-    extra = [r.upper() for r in remove]
+    if not drop_runtime:
+        own = []
+    extra = [r.upper() for r in (*_SECRET_NAMES, *remove)]
     removed: list[str] = []
     for name in list(env):
         upper = name.upper()
@@ -168,7 +173,7 @@ def clean_environment(
                 env[name] = os.pathsep.join(kept)
                 removed.append(f"{name} (entries inside the dashboard folder)")
             continue
-        listed = upper in _DROP_NAMES or upper.startswith(_DROP_PREFIXES)
+        listed = drop_runtime and (upper in _DROP_NAMES or upper.startswith(_DROP_PREFIXES))
         configured = any(upper == r or (r.endswith("*") and upper.startswith(r[:-1])) for r in extra)
         points_inside = any(d and d in value for d in own)
         if listed or configured or points_inside:
@@ -206,6 +211,28 @@ def launch_current(
     return LaunchedProcess(proc.pid, proc, label)
 
 
+# PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE
+_DETACHED_ACCESS = 0x1000 | 0x00100000 | 0x0001
+# Characters cmd.exe interprets even in a quoted argument (%VAR%, !VAR!) or outside one (& | < > ^).
+_CMD_SPECIAL = set('&|<>^%!"')
+
+
+def detached_command(exe_path: str, args: Sequence[str], cwd: Optional[str]) -> list[str]:
+    """The ``cmd /c start`` command line for ``launch_detached``.
+
+    cmd.exe would run anything after an ``&`` (or expand ``%VAR%``) in the path or the arguments, and
+    there is no escaping that is safe both inside and outside quotes - so such values are refused."""
+    folder = cwd or os.path.dirname(exe_path)
+    for value in (exe_path, folder, *args):
+        bad = sorted(_CMD_SPECIAL & set(str(value)))
+        if bad:
+            raise ValueError(
+                f"launch_method 'detached' cannot pass {' '.join(bad)} safely through cmd.exe ({value!r}). "
+                "Use launch_method: \"direct\" for this path/argument."
+            )
+    return ["cmd.exe", "/c", "start", "", "/D", folder, exe_path, *map(str, args)]
+
+
 def launch_detached(
     exe_path: str, args: Sequence[str], cwd: Optional[str], env: Optional[dict[str, str]] = None
 ) -> LaunchedProcess:
@@ -215,22 +242,27 @@ def launch_detached(
 
     import psutil
     import win32api
-    import win32con
 
+    command = detached_command(exe_path, args, cwd)
     started = time.time() - 1
     image = os.path.basename(exe_path).lower()
-    subprocess.Popen(
-        ["cmd.exe", "/c", "start", "", "/D", cwd or os.path.dirname(exe_path), exe_path, *args],
-        cwd=cwd, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    starter = subprocess.Popen(command, cwd=cwd, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         for proc in psutil.process_iter(["pid", "name", "create_time"]):
             info = proc.info
             if (info.get("name") or "").lower() == image and (info.get("create_time") or 0) >= started:
-                handle = win32api.OpenProcess(win32con.PROCESS_ALL_ACCESS, False, info["pid"])
+                try:
+                    # Only the rights the dashboard needs; PROCESS_ALL_ACCESS fails for an app that elevated itself.
+                    handle = win32api.OpenProcess(_DETACHED_ACCESS, False, info["pid"])
+                except Exception as exc:
+                    log.warning("Started %s (PID %s) but could not open it: %s", image, info["pid"], exc)
+                    handle = None
                 label = current_account() + (" (elevated)" if is_admin() else "")
                 return LaunchedProcess(info["pid"], handle, label)
+        code = starter.poll()
+        if code:  # 'start' itself failed (file not found, access denied, ...): no point waiting a minute
+            raise RuntimeError(f"Windows could not start {exe_path} through 'cmd /c start' (exit code {code}).")
         time.sleep(0.2)
     raise RuntimeError(f"{image} did not start within 60 seconds when started through 'cmd /c start'.")
 
@@ -350,16 +382,15 @@ def launch(
 
     A different user gets that user's own profile environment from Windows (nothing is inherited)."""
     policy = environment or {}
-    env: Optional[dict[str, str]] = None
-    if policy.get("clean", True) or policy.get("remove") or policy.get("set"):
-        env, removed = clean_environment(
-            remove=policy.get("remove") or [], set_vars=policy.get("set") or {}
-        ) if policy.get("clean", True) else (
-            {**os.environ, **{str(k): str(v) for k, v in (policy.get("set") or {}).items()}}, []
-        )
-        if removed:
-            log.info("Starting %s without %d variable(s) inherited from the dashboard: %s",
-                     os.path.basename(exe_path), len(removed), ", ".join(removed))
+    # Always an explicit environment: even with ``clean: false`` the access token must not be inherited.
+    env, removed = clean_environment(
+        remove=policy.get("remove") or [],
+        set_vars=policy.get("set") or {},
+        drop_runtime=bool(policy.get("clean", True)),
+    )
+    if removed:
+        log.info("Starting %s without %d variable(s) inherited from the dashboard: %s",
+                 os.path.basename(exe_path), len(removed), ", ".join(removed))
     if run_as == RUN_AS_ADMIN:
         return launch_elevated(exe_path, args, cwd, env)
     if run_as == RUN_AS_USER:

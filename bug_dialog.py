@@ -8,6 +8,7 @@ will see in Azure DevOps, and keeps a local draft if submission fails.
 """
 from __future__ import annotations
 
+import html
 from pathlib import Path
 from typing import Any, Optional
 
@@ -491,6 +492,7 @@ class BugDialog(QDialog):
         self.submit_requested.emit(report)
 
     def set_busy(self, busy: bool) -> None:
+        self._busy = busy
         for widget in (self.submit_btn, self.cancel_btn, self.save_btn, self.load_btn):
             widget.setEnabled(not busy)
         if busy:
@@ -546,7 +548,15 @@ class BugDialog(QDialog):
 
     def submission_succeeded(self, result: dict[str, Any]) -> None:
         self.created_bug = result
+        self._busy = False
         self.accept()
+
+    def reject(self) -> None:
+        """Esc / the title-bar X: ignored while the bug is being created, or the new bug would be lost."""
+        if getattr(self, "_busy", False):
+            self.message.setText("Please wait - the bug is still being created in Azure DevOps…")
+            return
+        super().reject()
 
     def save_draft(self) -> None:
         path = self.collect().save_draft(self.drafts_dir)
@@ -555,7 +565,11 @@ class BugDialog(QDialog):
     def load_draft(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Load bug draft", str(self.drafts_dir), "Bug drafts (*.json)")
         if path:
-            loaded = BugReport.load_draft(Path(path))
+            try:
+                loaded = BugReport.load_draft(Path(path))
+            except ValueError as exc:
+                self.message.setText(f"<span style='color:#ff7b72'>{html.escape(str(exc))}</span>")
+                return
             self.report = loaded
             self._fill_details(loaded)
             self.severity.setCurrentText(loaded.severity)

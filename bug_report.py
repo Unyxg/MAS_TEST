@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import html
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -239,7 +239,18 @@ class BugReport:
 
     @classmethod
     def load_draft(cls, path: Path) -> "BugReport":
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        data.pop("submit_error", None)
-        data["attachments"] = [Path(p) for p in data.get("attachments", [])]
-        return cls(**data)
+        """Read a draft written by ``save_draft``. Raises ValueError (with a readable message) for a file
+        that is not a bug draft; keys from other versions of the app are ignored."""
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"{Path(path).name} could not be read as a bug draft: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"{Path(path).name} is not a bug draft.")
+        known = {f.name for f in fields(cls)}
+        data = {k: v for k, v in data.items() if k in known}
+        data["attachments"] = [Path(p) for p in data.get("attachments") or [] if isinstance(p, str)]
+        try:
+            return cls(**data)
+        except TypeError as exc:  # a required field is missing
+            raise ValueError(f"{Path(path).name} is not a complete bug draft: {exc}") from exc

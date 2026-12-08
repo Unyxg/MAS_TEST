@@ -46,11 +46,11 @@ app:
   window_title_contains: ""              # optional filter to skip splash screens
   window_find_timeout_seconds: 60
   settle_seconds: 6                      # wait this long (after the app is idle) before embedding/docking; 0 = immediately
-  embed_mode: "align"                    # align (keeps the app's own frame, recommended for MAS) | reparent (SetParent) | dock (overlay)
+  embed_mode: "align"                    # align (keeps the app's own frame, recommended for MAS) | reparent | dock | find | exp_resize | exp_frame | exp_child | none
   run_as: "current"                      # current | admin | user (default of the "Run as" selector)
   run_as_account: ""                     # e.g. "CONTOSO\\qa.tester2" pre-filled for "different user"
   environment:                           # what the application inherits from the dashboard
-    clean: true                          # drop variables the dashboard's own runtime sets (QT_PLUGIN_PATH, _PYI_*, ...) and ADO_PAT
+    clean: true                          # drop variables the dashboard's own runtime sets (QT_PLUGIN_PATH, _PYI_*, ...); ADO_PAT is always dropped
     remove: []                           # extra variable names to drop ("NAME" or "PREFIX*")
     set: {}                              # extra variables to give it, e.g. {"MAS_MODE": "test"}
   launch_method: "direct"                # direct | detached (via "cmd /c start": the app is not a direct child of the dashboard)

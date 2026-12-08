@@ -6,8 +6,12 @@ main top-level window (HWND) by polling ``win32gui.EnumWindows``, and re-parents
 that window into a Qt host widget with ``win32gui.SetParent`` after stripping
 its native caption/borders so it looks like part of the dashboard.
 
-Two embedding modes are supported:
+Three embedding modes are supported:
 
+* ``align`` (default) - nothing about the window is changed (frame, styles, owner
+  and parent stay as they are); it is only moved and sized over the host frame
+  and kept there. The least invasive mode: applications that build pages
+  lazily (MAS's Options pages) draw correctly.
 * ``reparent`` - true child window via ``SetParent`` (what the brief asked for).
   Cross-process parent/child windows share an input queue, which some apps
   (Chromium/Electron, some WPF) handle badly.
@@ -78,6 +82,8 @@ def _int32(value: int) -> int:
     value &= 0xFFFFFFFF
     return value - (1 << 32) if value & 0x80000000 else value
 
+
+_WAIT_TIMEOUT = 258  # WaitForInputIdle result while the application is still busy
 
 if IS_WINDOWS:
     # Frame decorations removed from the target window.
@@ -256,7 +262,7 @@ class WindowManager:
                 raise EmbedError(f"Target process exited before showing a window (exit code {code}).")
             hwnd = self._best_window(pids, title_contains)
             if hwnd:
-                self._let_application_settle()
+                self._let_application_settle(cancel)
                 if not win32gui.IsWindow(hwnd):  # a splash screen closed while we waited: look again
                     continue
                 hwnd = self._best_window(self.candidate_pids(), title_contains) or hwnd
@@ -274,20 +280,29 @@ class WindowManager:
             f"No visible top-level window appeared for PID {self.pid} within the timeout."
         )
 
-    def _let_application_settle(self) -> None:
+    def _let_application_settle(self, cancel: Optional[threading.Event] = None) -> None:
         """Wait until the application's UI thread is idle, then a fixed time, before anything touches its window.
 
         Changing a window's frame/size while the application is still building its forms can leave
-        parts of it (lazily created option pages) without controls."""
+        parts of it (lazily created option pages) without controls. Stops early (EmbedError) when
+        ``cancel`` is set, so closing the dashboard or pressing Stop does not wait for the full minute."""
         if self.settle_seconds <= 0 or not self.process:
             return
         try:
             handle = getattr(self.process.handle, "_handle", None) or int(self.process.handle)
-            ctypes.windll.user32.WaitForInputIdle(ctypes.c_void_p(handle), 60000)
+            wait_for_input_idle = ctypes.windll.user32.WaitForInputIdle
+            for _ in range(60):  # up to 60 s, in 1 s slices so a cancel is noticed
+                if wait_for_input_idle(ctypes.c_void_p(handle), 1000) != _WAIT_TIMEOUT:
+                    break
+                if cancel is not None and cancel.is_set():
+                    break
         except Exception as exc:  # best effort
             log.debug("WaitForInputIdle failed: %s", exc)
         log.info("Waiting %.0f s for the application to finish starting before touching its window", self.settle_seconds)
-        time.sleep(self.settle_seconds)
+        if cancel is None:
+            time.sleep(self.settle_seconds)
+        elif cancel.wait(self.settle_seconds):
+            raise EmbedError("Window search cancelled.")
 
     def _best_window(self, pids: set[int], title_contains: Optional[str]) -> Optional[int]:
         """Pick the largest visible, unowned, titled top-level window of ``pids``."""
@@ -408,7 +423,7 @@ class WindowManager:
             x, y = win32gui.ClientToScreen(host_hwnd, (0, 0))
             win32gui.SetWindowPos(hwnd, 0, x, y, right - left, bottom - top, flags)
         elif kind == "frame":
-            win32gui.SetWindowLong(hwnd, win32con.GWL_STYLE, _int32(style & ~self._STRIP_STYLE))
+            win32gui.SetWindowLong(hwnd, win32con.GWL_STYLE, _int32(style & ~_STRIP_STYLE))
             win32gui.SetWindowPos(hwnd, 0, 0, 0, 0, 0, flags | win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_FRAMECHANGED)
         elif kind == "child":
             win32gui.SetWindowLong(hwnd, win32con.GWL_STYLE, _int32((style & ~win32con.WS_POPUP) | win32con.WS_CHILD | win32con.WS_VISIBLE))
@@ -655,14 +670,20 @@ class WindowManager:
         controls = ("STATIC", "BUTTON", "EDIT", "COMBOBOX", "LISTBOX", "RICHEDIT", "SYSLISTVIEW", "SYSTREEVIEW", "SYSTABCONTROL")
         kids: dict[int, list[int]] = {}
         for h in children:  # EnumChildWindows lists siblings top-most first
-            kids.setdefault(win32gui.GetParent(h), []).append(h)
+            try:
+                kids.setdefault(win32gui.GetParent(h), []).append(h)
+            except pywintypes.error:
+                pass  # closed while the report was being written
 
         def has_controls(h: int) -> bool:
             stack = list(kids.get(h, []))
             while stack:
                 cur = stack.pop()
-                if any(key in win32gui.GetClassName(cur).upper() for key in controls):
-                    return True
+                try:
+                    if any(key in win32gui.GetClassName(cur).upper() for key in controls):
+                        return True
+                except pywintypes.error:
+                    continue
                 stack.extend(kids.get(cur, []))
             return False
 
@@ -675,7 +696,7 @@ class WindowManager:
                     l, t, r, b = win32gui.GetWindowRect(h)
                 except pywintypes.error:
                     continue
-                if r - l >= 600 and b - t >= 300 and win32gui.IsWindowVisible(h):
+                if r - l >= 600 and b - t >= 300 and win32gui.IsWindowVisible(h):  # IsWindowVisible never raises
                     big.append(h)
             if len(big) >= 3:
                 stacks += 1
@@ -718,7 +739,11 @@ class WindowManager:
         win32gui.EnumWindows(collect, None)
         out += ["", f"== Other top-level windows of the application ({len(others)}) =="]
         for h in others[:60]:
-            out.append("  " + describe(h) + f" owner=0x{win32gui.GetWindow(h, win32con.GW_OWNER):X}")
+            try:
+                owner = f"0x{win32gui.GetWindow(h, win32con.GW_OWNER):X}"
+            except pywintypes.error:
+                owner = "?"
+            out.append("  " + describe(h) + f" owner={owner}")
         return "\n".join(out)
 
     def keep_dashboard_enabled(self) -> bool:
@@ -729,7 +754,7 @@ class WindowManager:
         dashboard itself: it stops accepting clicks and beeps. The dialog stays modal for the
         *application* (its own window remains disabled); only the dashboard is re-enabled.
         Returns True when something had to be re-enabled. Only needed in embed (SetParent) mode:
-        in dock mode the application is a separate window, so the dashboard is never disabled.
+        in dock and align modes the application is a separate window, so the dashboard is never disabled.
         """
         if not (IS_WINDOWS and self.mode == "reparent" and self._saved and self.host_hwnd):
             return False

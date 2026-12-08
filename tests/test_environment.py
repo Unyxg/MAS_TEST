@@ -1,6 +1,8 @@
 """The application under test must not inherit the dashboard runtime's own environment variables."""
 import os
 import sys
+
+import pytest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -60,3 +62,37 @@ def test_the_real_environment_is_left_untouched():
     before = dict(os.environ)
     run_as.clean_environment(own_dirs=[BUNDLE])
     assert dict(os.environ) == before
+
+
+def test_token_is_never_inherited_even_without_cleaning(monkeypatch):
+    seen = {}
+    monkeypatch.setenv("ADO_PAT", "secret")
+    monkeypatch.setenv("QT_PLUGIN_PATH", "plugins")
+    monkeypatch.setattr(run_as, "launch_current", lambda exe, args, cwd, env: seen.setdefault("env", env))
+    run_as.launch("app.exe", environment={"clean": False, "set": {"MAS_MODE": "test"}})
+    env = seen["env"]
+    assert "ADO_PAT" not in env
+    assert env["QT_PLUGIN_PATH"] == "plugins"  # clean: false keeps everything else
+    assert env["MAS_MODE"] == "test"
+
+
+def test_detached_command_line():
+    exe = os.path.join(os.sep, "apps", "MAS Pre-release", "MAS.exe")
+    cmd = run_as.detached_command(exe, ["/x"], None)
+    assert cmd == ["cmd.exe", "/c", "start", "", "/D", os.path.dirname(exe), exe, "/x"]
+
+
+@pytest.mark.parametrize("exe, args", [
+    (os.path.join(os.sep, "R&D", "MAS.exe"), []),
+    ("MAS.exe", ["a|b"]),
+    ("MAS.exe", ["%USERPROFILE%"]),
+])
+def test_detached_launch_refuses_what_cmd_would_interpret(exe, args):
+    with pytest.raises(ValueError, match="direct"):
+        run_as.detached_command(exe, args, os.sep + "apps")
+
+
+def test_password_not_in_repr():
+    creds = run_as.Credentials.parse("DOMAIN\\qa", "hunter2")
+    assert "hunter2" not in repr(creds)
+    assert (creds.domain, creds.username) == ("DOMAIN", "qa")

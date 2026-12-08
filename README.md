@@ -21,7 +21,7 @@ The window title shows the **build id** (for example `build 56d0331`). It matche
 Every push runs the **Windows build** workflow (`.github/workflows/windows-build.yml`) on a real Windows machine. It:
 
 1. runs the unit tests,
-2. runs a **smoke test**: it launches Notepad, embeds it (both modes), captures a screenshot and a GIF, and runs it as administrator and as a different user,
+2. runs a **smoke test**: it launches Notepad, places it in the dashboard (Align, Embed and Dock modes), captures a screenshot and a GIF, and runs it as administrator and as a different user,
 3. builds `MAS-QA-Bridge.exe` with PyInstaller and runs its `--self-test`,
 4. uploads the **`MAS-QA-Bridge-windows`** artifact.
 
@@ -58,7 +58,7 @@ python main_window.py
 
 ## Workflow
 
-1. **Browse… → ▶ Launch.** The application's window is embedded in the centre panel. *Pop out* returns it to the desktop, and *Re-embed* brings it back.
+1. **Browse… → ▶ Launch.** The application's window is placed over the centre panel (see [Embedding modes](#embedding-modes-header-drop-down)). *Pop out* returns it to the desktop, and *Re-embed* brings it back. A slow application gets up to a minute to show its window. If its first window closes while the application keeps running (a login form, say), the dashboard follows the next one.
 2. In the **Test Explorer**, pick a plan and a suite, then click a test point. The test case's steps load into the **Test Runner**. Shared steps are expanded.
 3. For each step, click **✓** or **✗** (or press F5/F6). When you fail a step, you can type the actual result. Take a screenshot for the current step with **📷** or F7, and start or stop a recording with **● Record** or F9.
 4. When a step fails, click **🐞 Report bug for this step**. See [Reporting bugs](#reporting-bugs).
@@ -166,7 +166,7 @@ It only sends fields that exist in your project's process (Agile, Scrum and CMMI
 | `main_window.py` | Entry point. Builds the window and connects all the pieces. Slow work runs on background threads. |
 | `widgets.py` | UI parts: Test Explorer, Step Runner (step cards), Evidence panel, Result panel, host frame. |
 | `theme.py` | Dark theme stylesheet and colours for each outcome. |
-| `window_manager.py` | Launches the app, finds its window (`EnumWindows` + `psutil` process tree) and embeds it using either **reparent** (`SetParent`) or **dock** mode. |
+| `window_manager.py` | Launches the app, finds its window (`EnumWindows` + `psutil` process tree) and places it with **align** (default), **reparent** (`SetParent`) or **dock** mode. |
 | `evidence_capture.py` | `mss` capture of the host area: PNG screenshots, GIF (`imageio`) or MP4 (`cv2`). |
 | `ado_test_api.py` | Azure DevOps REST client (7.1): browsing test plans, step parsing, runs/results/attachments, bugs. |
 | `qa_session.py` | Data model of one test execution: steps, their outcomes, evidence, timing and bugs raised. |
@@ -197,22 +197,45 @@ The account the app ran as is added to every bug's **Environment** section ("App
 
 ## What the application inherits from the dashboard
 
-A program started by the dashboard inherits its account, elevation and **environment variables**. The dashboard's own runtime adds some variables for itself (`QT_PLUGIN_PATH`, `QML2_IMPORT_PATH`, `_PYI_*`, `DLIB_*`). An application that uses a different version of Qt, or reads such variables, can misbehave when it inherits them: in one real case a page of the application stayed empty only when it was started from here, and those variables were the only difference from a copy started from Explorer. The dashboard therefore removes them (and `ADO_PAT`, plus anything pointing into the dashboard's own folder) before starting the application. Adjust this under `app.environment` in `config.yaml`: `clean: false` restores the old behaviour, `remove` drops more names, `set` adds variables. The `Log → Compare how the application was started` report lists the variable *names* of every copy, so you can check what was passed.
+A program started by the dashboard inherits its account, elevation and **environment variables**. The dashboard's own runtime adds some variables for itself (`QT_PLUGIN_PATH`, `QML2_IMPORT_PATH`, `_PYI_*`, `DLIB_*`). An application that uses a different version of Qt, or reads such variables, can misbehave when it inherits them: in one real case a page of the application stayed empty only when it was started from here, and those variables were the only difference from a copy started from Explorer. The dashboard therefore removes them (and `ADO_PAT`, plus anything pointing into the dashboard's own folder) before starting the application. Adjust this under `app.environment` in `config.yaml`: `clean: false` passes everything else through unchanged (`ADO_PAT` is still removed), `remove` drops more names, `set` adds variables. The `Log → Compare how the application was started` report lists the variable *names* of every copy, so you can check what was passed.
 
 ## Embedding modes (header drop-down)
 
 | Mode | How | Best for |
 |---|---|---|
+| **Align (keeps its own frame)** — default | Nothing about the window is changed: it keeps its frame, styles, owner and parent. It is only moved and sized over the centre panel, follows the dashboard when it moves, resizes or is minimised, and is brought back on top when the dashboard is activated. | **MAS**, and any app whose pages are built lazily (Options pages drew empty in the other modes). |
 | **Embed (SetParent)** | The window becomes a real child of the dashboard. | Classic Win32, WinForms, Delphi and VB6 apps. |
 | **Dock (overlay)** | A borderless window, *owned* by the dashboard, positioned exactly over the centre panel. | Apps that misbehave when re-parented: Chromium/Electron, some WPF, apps that lose their menu bar. |
 
-Microsoft doesn't recommend cross-process `SetParent`: the two apps' input queues get linked, so if one freezes the other can too. Dock mode avoids this, so try it if an app behaves oddly when embedded.
+Troubleshooting modes, for finding out which step breaks an application:
+
+| Mode | What it does |
+|---|---|
+| **Find window only** | Finds the window and leaves it exactly as it is. |
+| **Test A: resize only** | Moves/sizes the window over the panel (no style change). |
+| **Test B: frame only** | Removes the caption and borders, keeps the position. |
+| **Test C: child only** | Makes it a child of the panel, keeps its own size. |
+| **Launch only** | Starts the application and does nothing else (no window search). |
+
+Switching to a troubleshooting mode while a window is placed releases it first.
+
+Microsoft doesn't recommend cross-process `SetParent`: the two apps' input queues get linked, so if one freezes the other can too. Align and Dock avoid this, so try them if an app behaves oddly when embedded.
+
+### Start-up settings (`app:` in `config.yaml`)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `embed_mode` | `align` | Mode selected at start (`align`, `reparent`, `dock`, `find`, `exp_resize`, `exp_frame`, `exp_child`, `none`). |
+| `window_find_timeout_seconds` | `60` | How long to wait for the application's window. Raise it for a slow-starting application. An older `config.yaml` may still say `20`. |
+| `settle_seconds` | `6` | After the window appears: wait until the application is idle, then this many seconds, before touching the window. Changing a window while the application is still building its forms can leave pages empty. |
+| `launch_method` | `direct` | `direct`: the dashboard starts the application. `detached`: started through `cmd /c start`, like a shortcut, so the dashboard is not its parent. `detached` refuses paths or arguments containing `& \| < > ^ % ! "`, which cmd.exe would interpret. |
+| `on_exit` | `release` | When the dashboard closes: `release` leaves the application running on the desktop, `terminate` closes it. |
 
 ## When a page of the application draws incorrectly in the dashboard
 
 Some applications draw part of a page with separate child windows (older Windows controls such as classic text boxes and drop-downs). Embedding can confuse them, or a different DPI scaling between the dashboard and the application can displace them. Quick checks:
 
-1. Switch the header to **Dock (overlay)**. The application then keeps its own window (placed over the panel), so this class of problem disappears.
+1. Switch the header to **Align** (the default). The application then keeps its own, unchanged window placed over the panel, so this class of problem disappears. This fixed the empty *General* and *Build Label Setup* Options pages in MAS.
 2. Click **Pop out**: if the page is fine on the desktop, the problem is specific to embedding.
 3. Hide the Test Explorer (**Ctrl+E**) or enlarge the dashboard: if the page then draws, the application needs more room than the panel gave it.
 4. If the application behaves differently when started from the dashboard than when you start it yourself, a program started by the dashboard inherits the dashboard's account and elevation, so **start the dashboard the same way you start the application** (same account, same "Run as administrator" choice) and keep **Run as: me**. To compare how the two were started, open **Log → Compare how the application was started** (Ctrl+Shift+P) once with the application started from the dashboard and once with a copy you started yourself. It lists account, folder, session, elevation and the *names* of the environment variables (never their values). Start the dashboard as administrator so it can read other accounts' processes.
