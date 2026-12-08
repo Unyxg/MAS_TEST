@@ -165,3 +165,40 @@ def test_bug_title_is_escaped(window, monkeypatch):
     monkeypatch.setattr(QMessageBox, "exec", lambda self: texts.append(self.text()))
     window._on_bug_created({"id": 1, "url": "https://x/1", "title": "qty < 0 & total"})
     assert "qty &lt; 0 &amp; total" in texts[0]
+
+
+def test_publish_waits_for_a_recording_being_saved(window, monkeypatch):
+    window._on_session_loaded(_session(window))
+    window._saving_recording = True  # F9 pressed, the GIF is still being written
+    infos = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: infos.append(a))
+    _, calls = _blocking_record_execution(window)
+    window.publish()
+    _wait(window)
+    assert calls == [] and infos
+
+
+def test_the_same_error_is_shown_once(monkeypatch):
+    shown = []
+    monkeypatch.setattr(QMessageBox, "critical", lambda *a, **k: shown.append(a))
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    main_window.install_excepthook()
+    for _ in range(3):  # e.g. a timer slot failing every 500 ms
+        try:
+            raise ValueError("again")
+        except ValueError:
+            sys.excepthook(*sys.exc_info())
+    assert len(shown) == 1
+
+
+def test_a_popped_out_window_is_not_followed(window, monkeypatch):
+    wm = window.window_manager
+    searches = []
+    monkeypatch.setattr(window, "_start_window_search", lambda on_error: searches.append(on_error))
+    monkeypatch.setattr(type(wm), "is_running", property(lambda self: True))
+    wm.hwnd, wm.pid = 0x1234, 42  # window_exists() is False off Windows: "the window closed"
+    window._on_watchdog()
+    assert searches == [] and wm.pid is None
+    wm.hwnd, wm.pid, wm._saved = 0x1234, 42, object()  # placed in the dashboard when it closed
+    window._on_watchdog()
+    assert len(searches) == 1 and wm.pid == 42

@@ -670,7 +670,8 @@ class MainWindow(QMainWindow):
 
     def _start_window_search(self, on_error: Callable[[str], None]) -> None:
         """Look for the application's main window on a worker thread, then embed it in the current mode."""
-        self._find_cancel = threading.Event()  # a fresh event: an earlier search may still be winding down
+        self._find_cancel.set()  # an earlier search (e.g. for an application that has since died) must not embed
+        self._find_cancel = threading.Event()
         cancel = self._find_cancel
         self._finding_window = True
 
@@ -855,12 +856,13 @@ class MainWindow(QMainWindow):
         self._update_controls()
 
     def _on_host_resized(self) -> None:
-        self.window_manager.fit_to_host()
+        if not self.isMinimized():  # fit_to_host shows the window, which a minimised dashboard has hidden
+            self.window_manager.fit_to_host()
         self._refresh_capture_region()
 
     def moveEvent(self, event: QMoveEvent) -> None:  # keeps a docked window glued to the frame
         super().moveEvent(event)
-        if self.window_manager.mode in ("dock", "align"):
+        if self.window_manager.mode in ("dock", "align") and not self.isMinimized():
             self.window_manager.fit_to_host()
 
     def changeEvent(self, event) -> None:
@@ -887,8 +889,9 @@ class MainWindow(QMainWindow):
     def _on_watchdog(self) -> None:
         wm = self.window_manager
         if wm.hwnd and not wm.window_exists() and not self._finding_window:
+            was_placed = wm.is_placed  # a popped-out window is not followed: the tester took it out
             wm.forget()
-            if wm.pid is not None and wm.is_running:
+            if was_placed and wm.pid is not None and wm.is_running:
                 # E.g. a login form closed and the main form is still to come: follow the next window.
                 log.info("Application window closed but the application is still running - looking for its next window")
                 self._start_window_search(on_error=self._on_refind_error)
@@ -903,9 +906,14 @@ class MainWindow(QMainWindow):
             self.rec_pill.set_state(f"● REC {text}", "rec")
             self.rec_pill.show()
             self.evidence_panel.set_recording(True, text)
-        elif self.rec_pill.isVisible() and self.rec_pill.property("kind") == "rec":
+        elif self._recording_awaits_save():
             # Capture stopped by itself (max length reached) - save what we have.
             self.stop_recording()
+
+    def _recording_awaits_save(self) -> bool:
+        """The capture stopped by itself (maximum length) and what it recorded has not been saved yet."""
+        return (not self._saving_recording and not self.recorder.is_recording
+                and self.rec_pill.isVisible() and self.rec_pill.property("kind") == "rec")
 
     def _on_refind_error(self, message: str) -> None:
         log.info("No further application window: %s", message)
@@ -1180,6 +1188,9 @@ class MainWindow(QMainWindow):
     def publish(self) -> None:
         if self.session is None or self.ado_client is None or self._publishing:
             return
+        if self._saving_recording:
+            QMessageBox.information(self, APP_NAME, "The recording is still being saved. Publish again in a moment.")
+            return
         session = self.session
         if self.session_published:
             answer = QMessageBox.question(
@@ -1216,9 +1227,11 @@ class MainWindow(QMainWindow):
                     return  # bug form was cancelled
 
         comment = self.publish_panel.comment_edit.toPlainText().strip() or None
-        stop_recording = self.recorder.is_recording and bool(self.ev_cfg.get("auto_stop_on_publish", True))
+        # Includes a recording that stopped by itself (maximum length) and has not been saved yet.
+        unsaved = self.recorder.is_recording or self._recording_awaits_save()
+        stop_recording = unsaved and bool(self.ev_cfg.get("auto_stop_on_publish", True))
 
-        save_recording = self._begin_saving_recording() if stop_recording and not self._saving_recording else None
+        save_recording = self._begin_saving_recording() if stop_recording else None
         client = self.ado_client
 
         def job() -> dict[str, Any]:
@@ -1409,6 +1422,7 @@ def install_excepthook() -> None:
     """Report unexpected errors instead of dying: without ``sys.excepthook`` PyQt6 aborts the whole
     application when a slot raises (unpublished results, the recording and the window layout are lost)."""
     showing = False
+    shown: set[tuple[str, str, int]] = set()  # each error is shown once (a timer could repeat it forever)
 
     def hook(exc_type: type[BaseException], exc: BaseException, tb: Any) -> None:
         nonlocal showing
@@ -1416,8 +1430,11 @@ def install_excepthook() -> None:
             sys.__excepthook__(exc_type, exc, tb)
             return
         log.error("Unexpected error:\n%s", "".join(traceback.format_exception(exc_type, exc, tb)))
-        if showing or QApplication.instance() is None:
-            return  # one message at a time; the rest are in the log
+        frames = traceback.extract_tb(tb)
+        where = (exc_type.__name__, frames[-1].filename, frames[-1].lineno or 0) if frames else (exc_type.__name__, "", 0)
+        if showing or where in shown or QApplication.instance() is None:
+            return  # one message at a time, once per error; everything is in the log
+        shown.add(where)
         showing = True
         try:
             QMessageBox.critical(

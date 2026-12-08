@@ -154,6 +154,11 @@ class WindowManager:
         return bool(self._live_processes())
 
     @property
+    def is_placed(self) -> bool:
+        """The window was put in the dashboard (and not popped out), whether or not it still exists."""
+        return self._saved is not None
+
+    @property
     def is_embedded(self) -> bool:
         return self._saved is not None and self.window_exists()
 

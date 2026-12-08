@@ -9,6 +9,7 @@ will see in Azure DevOps, and keeps a local draft if submission fails.
 from __future__ import annotations
 
 import html
+import logging
 from pathlib import Path
 from typing import Any, Optional
 
@@ -43,6 +44,8 @@ from PyQt6.QtWidgets import (
 
 from ado_test_api import hidden_error_count, rule_error_fields
 from bug_report import IMAGE_SUFFIXES, PRIORITIES, REPRODUCIBILITY, SEVERITIES, BugReport
+
+log = logging.getLogger(__name__)
 
 
 def _text_edit(placeholder: str, height: int) -> QPlainTextEdit:
@@ -500,8 +503,12 @@ class BugDialog(QDialog):
 
     def submission_failed(self, error: str) -> None:
         """Keep the form open, explain the error, add any field Azure DevOps rejected, keep a draft."""
-        draft = self.collect().save_draft(self.drafts_dir, error)
-        self.set_busy(False)
+        self.set_busy(False)  # first: the form must never stay locked
+        try:
+            draft = self.collect().save_draft(self.drafts_dir, error)
+        except OSError as exc:
+            draft = None
+            log.warning("Could not save the bug draft: %s", exc)
         named = rule_error_fields(error)
         hidden = hidden_error_count(error)
         hint = ""
@@ -541,8 +548,9 @@ class BugDialog(QDialog):
         self.message.setText(
             "<span style='color:#ff7b72'><b>✖ Bug not created.</b></span>"
             + (hint or "<br><span style='color:#ff7b72'>Azure DevOps refused it - details below.</span>")
-            + f"<br><span style='color:#9199a5'>Draft saved: {draft}</span>"
-            + f"<br><span style='color:#9199a5'>Technical detail: {technical}</span>"
+            + (f"<br><span style='color:#9199a5'>Draft saved: {html.escape(str(draft))}</span>" if draft
+               else "<br><span style='color:#e3b341'>The draft could not be saved.</span>")
+            + f"<br><span style='color:#9199a5'>Technical detail: {html.escape(technical)}</span>"
         )
         self.message.adjustSize()
 

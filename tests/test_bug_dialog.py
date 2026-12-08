@@ -93,3 +93,16 @@ def test_form_cannot_be_closed_while_the_bug_is_being_created(client, tmp_path):
     assert dialog.isVisible()
     dialog.submission_succeeded({"id": 1})
     assert not dialog.isVisible() and dialog.created_bug == {"id": 1}
+
+
+def test_form_unlocks_even_if_the_draft_cannot_be_saved(client, tmp_path, monkeypatch):
+    dialog = BugDialog(_report(), client.bug_metadata(), tmp_path)
+    dialog.set_busy(True)
+
+    def disk_full(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(BugReport, "save_draft", disk_full)
+    dialog.submission_failed("HTTP 500 server error")
+    assert dialog.cancel_btn.isEnabled()
+    assert "could not be saved" in dialog.message.text()

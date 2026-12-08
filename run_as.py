@@ -213,6 +213,7 @@ def launch_current(
 
 # PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE
 _DETACHED_ACCESS = 0x1000 | 0x00100000 | 0x0001
+_PROCESS_QUERY_INFORMATION = 0x0400
 # Characters cmd.exe interprets even in a quoted argument (%VAR%, !VAR!) or outside one (& | < > ^).
 _CMD_SPECIAL = set('&|<>^%!"')
 
@@ -252,12 +253,17 @@ def launch_detached(
         for proc in psutil.process_iter(["pid", "name", "create_time"]):
             info = proc.info
             if (info.get("name") or "").lower() == image and (info.get("create_time") or 0) >= started:
-                try:
-                    # Only the rights the dashboard needs; PROCESS_ALL_ACCESS fails for an app that elevated itself.
-                    handle = win32api.OpenProcess(_DETACHED_ACCESS, False, info["pid"])
-                except Exception as exc:
-                    log.warning("Started %s (PID %s) but could not open it: %s", image, info["pid"], exc)
-                    handle = None
+                handle = None
+                # Only the rights the dashboard needs (PROCESS_ALL_ACCESS fails for an app that elevated
+                # itself); QUERY_INFORMATION lets WaitForInputIdle work, the limited set is the fallback.
+                for access in (_DETACHED_ACCESS | _PROCESS_QUERY_INFORMATION, _DETACHED_ACCESS):
+                    try:
+                        handle = win32api.OpenProcess(access, False, info["pid"])
+                        break
+                    except Exception as exc:
+                        log.debug("OpenProcess(0x%X) for PID %s failed: %s", access, info["pid"], exc)
+                if handle is None:
+                    log.warning("Started %s (PID %s) but could not open it", image, info["pid"])
                 label = current_account() + (" (elevated)" if is_admin() else "")
                 return LaunchedProcess(info["pid"], handle, label)
         code = starter.poll()
