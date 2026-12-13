@@ -995,9 +995,14 @@ class WindowManager:
         width, height = region.get("width", 0), region.get("height", 0)
         points = [(left + int(width * fx), top + int(height * fy)) for fy in (0.1, 0.5, 0.9) for fx in (0.1, 0.5, 0.9)]
         app = self._app_pids()
+        # Embed (SetParent) mode: the application is a child of the dashboard, so at top level the
+        # dashboard's own window is what shows it.
+        host_root = win32gui.GetAncestor(hwnd, win32con.GA_ROOT) if self.mode == "reparent" and self._saved else None
         for owner in dict.fromkeys(self.windows_at(points, self._top_level_stack())):
             if owner is None:
                 return "part of the area shows no window"
+            if host_root and owner == host_root:
+                continue
             try:
                 pid = win32process.GetWindowThreadProcessId(owner)[1]
             except pywintypes.error:

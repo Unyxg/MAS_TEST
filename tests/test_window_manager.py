@@ -272,3 +272,12 @@ def test_windows_error_reporting_dialog_is_recognised(monkeypatch):
     monkeypatch.setattr(window_manager.psutil, "process_iter", lambda attrs=None: procs)
     assert "crashed" in WindowManager._crash_dialog_for({4242})
     assert WindowManager._crash_dialog_for({7}) is None
+
+
+def test_capture_allowed_in_embed_mode_where_the_application_is_a_child(monkeypatch):
+    desktop = FakeDesktop([DASH], {DASH: 1000, MAS: 2000}, foreground=DASH, rects={DASH: (0, 0, 800, 600)})
+    desktop.GA_ROOT = 2
+    desktop.GetAncestor = lambda hwnd, flag: DASH  # MAS's top-level ancestor is the dashboard
+    desktop.IsWindow = lambda hwnd: hwnd in (DASH, MAS)
+    wm = _placed(monkeypatch, desktop, mode="reparent")
+    assert wm.capture_blocker(REGION) is None

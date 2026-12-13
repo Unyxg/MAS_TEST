@@ -1128,8 +1128,9 @@ class MainWindow(QMainWindow):
             text = f"Start a new run of TC {session.point.test_case_id}? The published result stays in Azure DevOps."
         else:
             text = f"Reload TC {session.point.test_case_id} from Azure DevOps?"
-        if QMessageBox.question(self, APP_NAME, text) != QMessageBox.StandardButton.Yes:
-            return
+        buttons = QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        if QMessageBox.question(self, APP_NAME, text, buttons, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return  # (No is the default: an accidental Enter must not throw results away)
         self._autosave_timer.stop()
         autosave.discard(self.autosave_dir, session.point.id)
         self.statusBar().showMessage(f"Starting a new run of TC {session.point.test_case_id}…")
