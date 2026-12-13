@@ -101,9 +101,15 @@ class SingleInstance(QObject):
         if not socket.waitForConnected(1000):
             return False
         socket.write(b"activate")
-        delivered = socket.waitForBytesWritten(1000)
+        socket.flush()
+        # (On Windows the bytes are often written at once; waitForBytesWritten then returns False.)
+        if socket.bytesToWrite() and not socket.waitForBytesWritten(1000):
+            socket.abort()
+            return False
         socket.disconnectFromServer()
-        return delivered
+        if socket.state() != QLocalSocket.LocalSocketState.UnconnectedState:
+            socket.waitForDisconnected(1000)
+        return True
 
     def listen(self) -> bool:
         """Start answering other copies (call after ``claim`` returned True)."""
@@ -121,6 +127,7 @@ class SingleInstance(QObject):
         while self._server is not None and self._server.hasPendingConnections():
             socket = self._server.nextPendingConnection()
             socket.readyRead.connect(lambda s=socket: self._on_message(s))
+            socket.disconnected.connect(lambda s=socket: self._on_message(s))  # data that arrived with the close
             socket.disconnected.connect(socket.deleteLater)
             if socket.bytesAvailable():
                 self._on_message(socket)
