@@ -317,3 +317,16 @@ def test_run_link_parsing():
     assert parse_run_link("1151243") == (1151243, None) and parse_run_link("1151243/100001") == (1151243, 100001)
     with pytest.raises(ValueError):
         parse_run_link("not a link")
+
+
+def test_blocked_and_not_run_steps_are_published_with_their_reason():
+    from qa_session import BLOCKED, NOT_RUN, TestPoint, TestSession, TestStep
+
+    steps = [TestStep(i + 1, i + 1, f"{i + 2:08x}", str(i + 1), f"step {i + 1}") for i in range(3)]
+    session = TestSession(TestPoint(1, 2, "t"), steps)
+    session.set_step_outcome(0, "Passed")
+    session.set_step_outcome(1, BLOCKED, "Licence server down")
+    session.set_step_outcome(2, NOT_RUN, "Needs a second monitor")
+    actions = AdoTestClient.build_iteration(session, BLOCKED)["actionResults"]
+    assert [a["outcome"] for a in actions] == ["Passed", "Blocked", "NotExecuted"]
+    assert actions[1]["comment"] == "Licence server down" and "errorMessage" not in actions[1]

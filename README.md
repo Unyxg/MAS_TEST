@@ -21,7 +21,7 @@ The window title shows the **build id** (for example `build 56d0331`). It matche
 Every push runs the **Windows build** workflow (`.github/workflows/windows-build.yml`) on a real Windows machine. It:
 
 1. runs the unit tests,
-2. runs a **smoke test**: it launches Notepad, places it in the dashboard (Align, Embed and Dock modes), captures a screenshot and a GIF, and runs it as administrator and as a different user,
+2. runs a **smoke test**: it launches Notepad, places it in the dashboard (Align, Embed and Dock modes), captures a screenshot and a GIF, checks that the application stays above the dashboard and that a covered application is not captured, and runs it as administrator and as a different user,
 3. builds `MAS-QA-Bridge.exe` with PyInstaller and runs its `--self-test`,
 4. uploads the **`MAS-QA-Bridge-windows`** artifact.
 
@@ -60,9 +60,14 @@ python main_window.py
 
 1. **Browse… → ▶ Launch.** The application's window is placed over the centre panel (see [Embedding modes](#embedding-modes-header-drop-down)). *Pop out* returns it to the desktop, and *Re-embed* brings it back. A slow application gets up to a minute to show its window. If the placed window closes while the process the dashboard started keeps running (a login form, say), the dashboard follows that process's next window. It never takes over a copy you started yourself, or a window you popped out.
 2. In the **Test Explorer**, pick a plan and a suite, then click a test point. The test case's steps load into the **Test Runner**. Shared steps are expanded.
-3. For each step, click **✓** or **✗** (or press F5/F6). When you fail a step, you can type the actual result. Take a screenshot for the current step with **📷** or F7, and start or stop a recording with **● Record** or F9.
+3. For each step, click **✓** or **✗** (or press F5/F6). A step you could not execute is marked with **⊘**: *Blocked* (F8) or *Not run*. Blocked and Not run steps need a reason, and failed steps can describe the actual result; the box grows to several lines. Use **Step N** (Ctrl+G) or **Next unmarked** to move around a long test, and drag the handles between steps, evidence and result to give the steps more room.
+   - Take a screenshot for the current step with **📷** or F7, and start or stop a recording with **● Record** or F9. Recordings are MP4 by default (GIF is about ten times larger and slower to save); saving shows a percentage.
+   - **📄 Add file…** adds existing files, such as the application's `GeneralException.log`, as evidence for the current step. A copy is uploaded with the result.
+   - Evidence must show the application. If another window covers it, or it is minimised or closed, a screenshot is **not saved** (you get a warning), and a recording pauses ("application hidden") and leaves that time out.
+   - Untick an evidence item to leave it out of the upload.
+   - Your results are saved on this computer as you work. If the bridge closes (or crashes) before you publish, it offers to restore them at the next start, or when you open that test again.
 4. When a step fails, click **🐞 Report bug for this step**. See [Reporting bugs](#reporting-bugs).
-5. Check the **Result** panel. The outcome is worked out from the steps: any failed step makes it Failed, and all passed makes it Passed. You can override it with Blocked or N/A. Then click **Publish** (Ctrl+Enter). Bugs you raised are linked to the result.
+5. Check the **Result** panel. The outcome is worked out from the steps: any failed step makes it Failed, otherwise any blocked step makes it Blocked, and all passed makes it Passed. You can override it with Blocked or N/A. Then click **Publish** (Ctrl+Enter). Bugs you raised are linked to the result. If some steps are not marked, the bridge says how many ("Only 5 of 21 steps are marked") before publishing. To run the same test again, click **↻ New run** or click the test again in the Test Explorer.
 
 Publishing does the following:
 
@@ -169,6 +174,8 @@ It only sends fields that exist in your project's process (Agile, Scrum and CMMI
 | `window_manager.py` | Launches the app, finds its window (`EnumWindows` + `psutil` process tree) and places it with **align** (default), **reparent** (`SetParent`) or **dock** mode. |
 | `evidence_capture.py` | `mss` capture of the host area: PNG screenshots, GIF (`imageio`) or MP4 (`cv2`). |
 | `ado_test_api.py` | Azure DevOps REST client (7.1): browsing test plans, step parsing, runs/results/attachments, bugs. |
+| `autosave.py` | Saves unpublished results as you work and restores them after the bridge was closed. |
+| `single_instance.py` | One bridge per Windows user: a second start brings the open copy to the front. |
 | `qa_session.py` | Data model of one test execution: steps, their outcomes, evidence, timing and bugs raised. |
 | `bug_report.py` | Structure of a bug report, its validation, the Repro Steps HTML, and local drafts. |
 | `bug_dialog.py` | The "Report a bug" form: pre-filled, validated, with a live preview. |
@@ -245,5 +252,6 @@ Some applications draw part of a page with separate child windows (older Windows
 
 - A dashboard that isn't running as administrator cannot embed an elevated app (UIPI). Use *Restart as administrator*.
 - UWP/Store apps (for example the Windows 11 Calculator) cannot be embedded.
-- Recording captures the screen, so anything covering the application area is recorded too.
+- Evidence is checked for windows covering the application, but not for things drawn *inside* it (a tooltip of another program, for example).
+- Only one copy of the bridge runs per Windows user: starting it again brings the open copy to the front. A copy running as administrator cannot be brought forward from a normal one; you are asked instead.
 - Step-level attachments use the `iterationId`/`actionPath` query parameters. If a server rejects them, the file is attached to the result instead and a warning is logged.

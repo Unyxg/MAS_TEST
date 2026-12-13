@@ -129,6 +129,30 @@ def _is_cloaked(hwnd: int) -> bool:
     return bool(cloaked.value)
 
 
+_EXIT_CODES = {
+    0xE0434352: "an unhandled .NET exception",
+    0xC0000005: "an access violation",
+    0xC0000409: "a fatal error (fail-fast)",
+    0xC00000FD: "a stack overflow",
+    0x80131506: "a .NET runtime failure",
+    0xC0000142: "a start-up failure (DLL initialisation)",
+}
+
+
+def describe_exit(code: Optional[int], when: str = "before showing its window") -> str:
+    """Plain words for an application that ended (``when``: "before showing its window", "while in use")."""
+    if code is None:
+        return f"The application closed {when} - it may have crashed or shown an error and quit."
+    unsigned = code & 0xFFFFFFFF
+    if unsigned in _EXIT_CODES:
+        return f"The application crashed {when} ({_EXIT_CODES[unsigned]}, exit code 0x{unsigned:08X})."
+    if unsigned == 0:
+        return (f"The application closed by itself {when} (exit code 0) - for example because another copy "
+                "is already running, or it showed a message and quit.")
+    shown = f"0x{unsigned:08X}" if unsigned > 0xFFFF else str(code)
+    return f"The application closed {when} (exit code {shown}) - it may have crashed."
+
+
 class WindowManager:
     """Owns the lifecycle of one launched + embedded external application."""
 
@@ -272,14 +296,22 @@ class WindowManager:
         if self.pid is None:
             raise EmbedError("No process has been launched.")
 
-        deadline = time.monotonic() + (timeout if timeout is not None else self.find_timeout)
+        limit = timeout if timeout is not None else self.find_timeout
+        deadline = time.monotonic() + limit
+        next_crash_check = 0.0
+        pids: set[int] = set()
         while time.monotonic() < deadline:
             if cancel is not None and cancel.is_set():
                 raise EmbedError("Window search cancelled.")
             pids = self.candidate_pids(tree_only)
             if not pids:
                 code = run_as.handle_exit_code(self.process.handle) if self.process else None
-                raise EmbedError(f"Target process exited before showing a window (exit code {code}).")
+                raise EmbedError(describe_exit(code))
+            if time.monotonic() >= next_crash_check:  # a process scan: every 2 s is enough
+                next_crash_check = time.monotonic() + 2
+                crash = self._crash_dialog_for(pids)
+                if crash:
+                    raise EmbedError(crash)
             hwnd = self._best_window(pids, title_contains)
             if hwnd:
                 self._let_application_settle(cancel)
@@ -297,9 +329,56 @@ class WindowManager:
                 return hwnd
             time.sleep(self.poll_interval)
 
-        raise EmbedError(
-            f"No visible top-level window appeared for PID {self.pid} within the timeout."
-        )
+        raise EmbedError(self._no_window_message(pids, limit))
+
+    @staticmethod
+    def _crash_dialog_for(pids: set[int]) -> Optional[str]:
+        """Windows Error Reporting is showing "<app> has stopped working" for one of ``pids``."""
+        for proc in psutil.process_iter(["name", "cmdline"]):
+            if (proc.info.get("name") or "").lower() not in ("werfault.exe", "werfaultsecure.exe"):
+                continue
+            args = [str(a).lower() for a in (proc.info.get("cmdline") or [])]
+            for flag, value in zip(args, args[1:]):
+                if flag == "-p" and value.isdigit() and int(value) in pids:
+                    return ("The application crashed: Windows is showing its \"... has stopped working\" message. "
+                            "Close that message (the application then closes), then launch it again.")
+        return None
+
+    def _visible_titles(self, pids: set[int]) -> list[str]:
+        """Titles of every visible top-level window of ``pids`` (any size, owned or not)."""
+        titles: list[str] = []
+
+        def collect(hwnd: int, _: object) -> bool:
+            try:
+                if win32gui.IsWindowVisible(hwnd) and win32process.GetWindowThreadProcessId(hwnd)[1] in pids:
+                    title = win32gui.GetWindowText(hwnd).strip()
+                    if win32gui.GetClassName(hwnd) == "#32770":  # a message box: quote its text too
+                        try:
+                            text = win32gui.GetWindowText(win32gui.GetDlgItem(hwnd, 0xFFFF)).strip()
+                        except pywintypes.error:
+                            text = ""
+                        title = f"{title}: {text[:200]}" if text else title
+                    if title and title not in titles:
+                        titles.append(title)
+            except pywintypes.error:
+                pass
+            return True
+
+        try:
+            win32gui.EnumWindows(collect, None)
+        except pywintypes.error:
+            pass
+        return titles
+
+    def _no_window_message(self, pids: set[int], limit: float) -> str:
+        titles = self._visible_titles(pids) if pids else []
+        if titles:
+            shown = ", ".join(f"'{t[:240]}'" for t in titles[:4])
+            return (f"The application is running but did not show its main window within {limit:.0f} s. "
+                    f"It is showing: {shown} - probably an error message or a question waiting for an answer. "
+                    "Answer it in the application, then click Re-embed (or Stop app and Launch again).")
+        return (f"The application is running but showed no window within {limit:.0f} s. It may have stopped "
+                "responding, or it needs longer to start (app.window_find_timeout_seconds in config.yaml).")
 
     def _let_application_settle(self, cancel: Optional[threading.Event] = None) -> None:
         """Wait until the application's UI thread is idle, then a fixed time, before anything touches its window.
@@ -341,6 +420,8 @@ class WindowManager:
                     return True
                 if _is_cloaked(hwnd):
                     return True
+                if win32gui.GetClassName(hwnd) == "#32770":
+                    return True  # a message box / dialog (e.g. an error at start-up) is not the main window
                 title = win32gui.GetWindowText(hwnd)
                 if needle and needle not in title.lower():
                     return True

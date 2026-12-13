@@ -159,6 +159,30 @@ def main() -> int:
         wl, wt, _, _ = win32gui.GetWindowRect(hwnd)
         check("align: follows dashboard move", (wl, wt) == (x, y), f"{(wl, wt)} vs {(x, y)}")
         desktop_png("3_align")
+        dash = int(window.winId())
+        window._refresh_capture_region()
+        check("align: capture allowed while the application is on top",
+              wm.capture_blocker(window._capture_region) is None, str(wm.capture_blocker(window._capture_region)))
+        # The tester clicks the dashboard: it comes forward over the application; the guard puts it back.
+        win32gui.SetWindowPos(dash, win32con.HWND_TOP, 0, 0, 0, 0, win32con.SWP_NOMOVE | win32con.SWP_NOSIZE)
+        window.activateWindow()
+        pump(app, 1.0)
+        in_use = win32gui.GetForegroundWindow() == dash  # the guard acts only while the dashboard is in use
+        check("align: stays above the dashboard after the dashboard is clicked", wm._is_above(hwnd, dash),
+              f"dashboard in the foreground: {in_use}", required=in_use)
+        from PyQt6.QtWidgets import QWidget as _Cover
+        cover = _Cover()
+        cover.setWindowTitle("Cover")
+        cover.setGeometry(window.host_frame.mapToGlobal(window.host_frame.rect().center()).x() - 50,
+                          window.host_frame.mapToGlobal(window.host_frame.rect().center()).y() - 50, 300, 300)
+        cover.show()
+        win32gui.SetWindowPos(int(cover.winId()), win32con.HWND_TOP, 0, 0, 0, 0,
+                              win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE)
+        pump(app, 0.3)
+        blocker = wm.capture_blocker(window._capture_region)
+        check("align: capture refused while a window covers the application", bool(blocker), str(blocker))
+        cover.close()
+        pump(app, 0.3)
         window.showMinimized()
         pump(app, 1.0)
         check("align: minimised with the dashboard", bool(win32gui.IsIconic(hwnd)))

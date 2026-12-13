@@ -322,3 +322,149 @@ def test_badge_notices_an_application_that_exited(window, monkeypatch):
     window._alive_checked_at = 0
     window._on_watchdog()
     assert wm.pid is None and window.app_state.text() == "Application closed"
+
+
+# ---------------------------------------------------------------- steps: Blocked / Not run, publishing
+from qa_session import BLOCKED, NOT_RUN, UNSPECIFIED  # noqa: E402
+
+
+def test_blocked_and_not_run_need_a_reason_before_publishing(window, monkeypatch):
+    session = _session(window)
+    session.set_step_outcome(1, BLOCKED)
+    window._on_session_loaded(session)
+    infos = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: infos.append(a))
+    _, calls = _blocking_record_execution(window)
+    window.publish()
+    _wait(window)
+    assert calls == [] and "reason" in infos[0][2]
+    assert window.runner.current == 1  # taken to the step that needs it
+    window.runner.cards[1].comment_edit.setPlainText("Licence server down")
+    assert session.steps[1].comment == "Licence server down"
+    assert session.suggested_outcome() == BLOCKED
+
+
+def test_partial_run_warns_with_the_count(window, monkeypatch):
+    session = _session(window)
+    session.set_step_outcome(len(session.steps) - 1, UNSPECIFIED)
+    window._on_session_loaded(session)
+    texts, choice = [], {"publish": False}
+
+    def fake_exec(box):
+        texts.append(box.text())
+        wanted = next(b for b in box.buttons() if b.text().startswith("Publish as")) if choice["publish"] else None
+        monkeypatch.setattr(QMessageBox, "clickedButton", lambda self: wanted)
+
+    monkeypatch.setattr(QMessageBox, "exec", fake_exec)
+    window.publish_panel.outcome_combo.setCurrentText("Blocked")
+    release, calls = _blocking_record_execution(window)
+    release.set()
+    window.publish()
+    _wait(window)
+    total = len(session.steps)
+    assert texts == [f"Only {total - 1} of {total} steps are marked."] and calls == []
+    choice["publish"] = True
+    window.publish()
+    _wait(window)
+    assert len(calls) == 1
+
+
+def test_actual_result_keeps_several_lines(window):
+    session = _session(window)
+    session.set_step_outcome(0, "Failed")
+    window._on_session_loaded(session)
+    card = window.runner.cards[0]
+    card.comment_edit.setPlainText("Clicked Save.\nError: GeneralException\nThe file was not written.")
+    assert session.steps[0].comment.count("\n") == 2
+    assert card.comment_text() == session.steps[0].comment
+
+
+def test_go_to_step_and_next_unmarked(window):
+    session = _session(window)
+    for i in (3, 5):
+        session.set_step_outcome(i, UNSPECIFIED)
+    window._on_session_loaded(session)
+    runner = window.runner
+    runner.go_to_number(session.steps[2].number)
+    assert runner.current == 2
+    runner.next_unmarked()
+    assert runner.current == 3
+    runner.next_unmarked()
+    assert runner.current == 5
+    runner.next_unmarked()  # wraps around
+    assert runner.current == 3
+
+
+def test_existing_file_is_added_to_the_current_step(window, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QFileDialog
+
+    log_file = tmp_path / "GeneralException.log"
+    log_file.write_text("System.NullReferenceException", encoding="utf-8")
+    window._on_session_loaded(_session(window))
+    window.runner.set_current(2)
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *a, **k: ([str(log_file)], ""))
+    window.add_evidence_files()
+    item = window.session.evidence[-1]
+    assert item.kind == "file" and item.step_number == window.session.steps[2].number
+    assert item.path != log_file and item.path.read_text(encoding="utf-8") == "System.NullReferenceException"
+    assert item in window.session.attachments()  # uploaded when the result is published
+
+
+# ---------------------------------------------------------------- autosave, new run
+import autosave  # noqa: E402
+
+
+def test_results_are_saved_and_offered_when_the_test_is_opened_again(window, monkeypatch):
+    session = _session(window)
+    window._on_session_loaded(session)
+    session.set_step_outcome(0, "Failed", "boom")
+    window._refresh_session_views()
+    window._autosave_now()
+    assert autosave.find(window.autosave_dir, session.point.id)
+
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    fresh = window.ado_client.load_session(session.point)
+    window.session = None
+    window._on_session_loaded(fresh)
+    assert fresh.steps[0].outcome == "Failed" and fresh.steps[0].comment == "boom"
+
+
+def test_publishing_deletes_the_saved_results(window):
+    session = _session(window)
+    window._on_session_loaded(session)
+    window._autosave_now()
+    assert autosave.find(window.autosave_dir, session.point.id)
+    window.publish()
+    _wait(window)
+    assert window.session_published
+    assert autosave.find(window.autosave_dir, session.point.id) is None
+
+
+def test_clicking_the_open_test_again_starts_a_new_run(window, monkeypatch):
+    session = _session(window)
+    window._on_session_loaded(session)
+    window.publish()
+    _wait(window)
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a[2]) or QMessageBox.StandardButton.Yes)
+    window.open_point(session.point)  # same test point again
+    _wait(window)
+    assert asked and "new run" in asked[0]
+    assert window.session is not session and window.session.done_count == 0 and not window.session_published
+
+
+def test_crash_is_named_on_the_badge(window, monkeypatch):
+    wm = window.window_manager
+    monkeypatch.setattr(type(wm), "is_running", property(lambda self: True))  # kept alive by Windows' crash message
+    wm.pid = 42
+    window._on_find_error("The application crashed: Windows is showing its \"... has stopped working\" message.")
+    assert window.app_state.text() == "Application crashed" and wm.pid == 42  # Stop app still works
+
+
+def test_waiting_for_the_next_window_is_not_starting(window, monkeypatch):
+    wm = window.window_manager
+    monkeypatch.setattr(window, "_run_task", lambda *a, **k: None)
+    wm.pid = 42
+    window._start_window_search(on_error=lambda m: None, tree_only=True)
+    window._update_controls()
+    assert window.app_state.text() == "Waiting for its next window…"

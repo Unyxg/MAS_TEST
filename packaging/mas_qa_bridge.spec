@@ -31,6 +31,8 @@ a = Analysis(
         "build_info",
         "demo_data",
         "self_test",
+        "single_instance",
+        "PyQt6.QtNetwork",
         "win32cred",
         "win32timezone",
         "win32com.shell.shell",

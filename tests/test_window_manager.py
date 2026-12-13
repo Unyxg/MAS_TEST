@@ -256,3 +256,19 @@ def test_capture_refused_without_an_application_window(monkeypatch):
     wm = _placed(monkeypatch, desktop)
     wm.hwnd = None
     assert "not open" in wm.capture_blocker(REGION)
+
+
+def test_exit_codes_are_explained():
+    from window_manager import describe_exit
+
+    assert "unhandled .NET exception" in describe_exit(0xE0434352 - (1 << 32))  # as a signed int
+    assert "crashed" in describe_exit(0xC0000005)
+    assert "exit code 0" in describe_exit(0)
+    assert "while it was in use" in describe_exit(3, "while it was in use")
+
+
+def test_windows_error_reporting_dialog_is_recognised(monkeypatch):
+    procs = [SimpleNamespace(info={"name": "WerFault.exe", "cmdline": ["C:\\\\Windows\\\\WerFault.exe", "-u", "-p", "4242", "-s", "1"]})]
+    monkeypatch.setattr(window_manager.psutil, "process_iter", lambda attrs=None: procs)
+    assert "crashed" in WindowManager._crash_dialog_for({4242})
+    assert WindowManager._crash_dialog_for({7}) is None

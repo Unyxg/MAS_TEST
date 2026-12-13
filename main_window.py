@@ -20,6 +20,7 @@ import argparse
 import html
 import logging
 import os
+import shutil
 import sys
 import threading
 import time
@@ -29,6 +30,8 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import yaml
+
+import autosave
 from PyQt6.QtCore import QEvent, QObject, QPoint, QRunnable, QSettings, Qt, QThreadPool, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QCloseEvent, QDesktopServices, QKeySequence, QMoveEvent, QShortcut
 from PyQt6.QtWidgets import (
@@ -56,12 +59,12 @@ from ado_test_api import AdoConfig, AdoTestClient, parse_run_link
 from bug_dialog import BugDialog
 from bug_report import BugReport
 from evidence_capture import EvidenceBlocked, EvidenceRecorder, Region
-from qa_session import FAILED, PASSED, UNSPECIFIED, EvidenceItem, TestPoint, TestSession
+from qa_session import BLOCKED, FAILED, NEEDS_REASON, PASSED, STEP_LABELS, UNSPECIFIED, EvidenceItem, TestPoint, TestSession
 from system_info import collect_environment, get_file_version
 from theme import STYLESHEET
 from widgets import EvidencePanel, HostFrame, PublishPanel, RunAsDialog, StatusPill, StepRunner, TestExplorer
 import run_as
-from window_manager import EMBED_MODES, IS_WINDOWS, EmbedError, WindowManager
+from window_manager import EMBED_MODES, IS_WINDOWS, EmbedError, WindowManager, describe_exit
 
 if IS_WINDOWS:
     import win32gui
@@ -162,7 +165,8 @@ class Task(QRunnable):
             result = self.fn(*self.args, **self.kwargs)
         except Exception as exc:  # reported to the UI
             log.debug(traceback.format_exc())
-            self.signals.failed.emit(f"{type(exc).__name__}: {exc}")
+            # Our own messages are written for the tester; others get their type for the log/support.
+            self.signals.failed.emit(str(exc) if isinstance(exc, EmbedError) else f"{type(exc).__name__}: {exc}")
         else:
             self.signals.succeeded.emit(result)
         finally:
@@ -229,6 +233,7 @@ class MainWindow(QMainWindow):
         self._save_progress = _ProgressSignal(self)
         self._save_progress.changed.connect(self._on_save_progress)
         self._app_note: Optional[tuple[str, str]] = None  # shown instead of "Not running" (e.g. "Launch failed")
+        self.autosave_dir = output_dir / "autosave"
         self._alive_checked_at = 0.0
 
         self.session: Optional[TestSession] = None
@@ -237,6 +242,7 @@ class MainWindow(QMainWindow):
         self._saving_recording = False  # a recording is being written (guards the watchdog's auto-save)
         self._find_cancel = threading.Event()  # set to stop a running window search
         self._finding_window = False
+        self._search_is_refind = False
         self.loose_evidence: list[EvidenceItem] = []  # captured before a test was selected
         self._recording_ref: tuple[Optional[int], Optional[str]] = (None, None)
 
@@ -265,8 +271,15 @@ class MainWindow(QMainWindow):
 
         self._set_exe_path(self.exe_path)
         self._update_controls()
+        # Unpublished results are written to disk a moment after every change (see autosave.py).
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.setSingleShot(True)
+        self._autosave_timer.setInterval(1500)
+        self._autosave_timer.timeout.connect(self._autosave_now)
+        self.publish_panel.comment_edit.textChanged.connect(self._schedule_autosave)
         if self.ado_client is not None:
             QTimer.singleShot(0, self.load_plans)
+            QTimer.singleShot(300, self._offer_saved_results)
 
     # ================================================================== UI
     def _build_ui(self) -> None:
@@ -343,6 +356,7 @@ class MainWindow(QMainWindow):
         right_layout.setSpacing(8)
         self.runner = StepRunner()
         self.runner.step_outcome.connect(self.set_step_outcome)
+        self.runner.new_run_requested.connect(self.new_run)
         self.runner.step_comment.connect(self._on_step_comment)
         self.runner.screenshot_requested.connect(self.take_screenshot)
         self.evidence_panel = EvidencePanel()
@@ -354,14 +368,32 @@ class MainWindow(QMainWindow):
         self.evidence_panel.attach_existing_requested.connect(self.attach_to_published_run)
         default_format = str(self.ev_cfg.get("format", "MP4")).upper()
         self.evidence_panel.format_combo.setCurrentText(default_format if default_format in ("GIF", "MP4") else "MP4")
-        self.evidence_panel.setMaximumHeight(180)
+        self.evidence_panel.add_files_requested.connect(self.add_evidence_files)
+        self.evidence_panel.setMinimumHeight(120)
         self.publish_panel = PublishPanel()
         self.publish_panel.bug_requested.connect(lambda: self.open_bug_dialog())
         self.runner.bug_requested.connect(self.open_bug_dialog)
         self.publish_panel.publish_requested.connect(self.publish)
-        right_layout.addWidget(self.runner, stretch=1)
-        right_layout.addWidget(self.evidence_panel)
-        right_layout.addWidget(self.publish_panel)
+        # Steps / evidence / result share the column through a splitter: drag the handles to give the
+        # steps more room (the sizes are remembered).
+        self._right_splitter = QSplitter(Qt.Orientation.Vertical)
+        self._right_splitter.setHandleWidth(8)
+        self._right_splitter.setChildrenCollapsible(False)
+        self._right_splitter.addWidget(self.runner)
+        self._right_splitter.addWidget(self.evidence_panel)
+        self._right_splitter.addWidget(self.publish_panel)
+        self._right_splitter.setStretchFactor(0, 1)
+        saved = QSettings(APP_NAME, APP_NAME).value("ui/right_splitter")
+        if saved is None or not self._right_splitter.restoreState(saved):
+            # Most of the column for the steps; evidence and result at their smallest useful size.
+            QTimer.singleShot(0, lambda: self._right_splitter.setSizes([
+                max(300, self._right_splitter.height() - 150 - self.publish_panel.minimumSizeHint().height()),
+                150, self.publish_panel.minimumSizeHint().height(),
+            ]))
+        self._right_splitter.splitterMoved.connect(
+            lambda *_: QSettings(APP_NAME, APP_NAME).setValue("ui/right_splitter", self._right_splitter.saveState())
+        )
+        right_layout.addWidget(self._right_splitter)
         splitter.addWidget(right)
 
         splitter.setStretchFactor(0, 0)
@@ -506,6 +538,8 @@ class MainWindow(QMainWindow):
         bindings = {
             "F5": lambda: self._shortcut_step(PASSED),
             "F6": lambda: self._shortcut_step(FAILED),
+            "F8": lambda: self._shortcut_step(BLOCKED),
+            "Ctrl+G": lambda: self.runner.focus_goto(),
             "F7": lambda: self.take_screenshot(self.runner.current),
             "F9": self.toggle_recording,
             "Ctrl+Return": self.publish,
@@ -587,7 +621,9 @@ class MainWindow(QMainWindow):
             self.app_state.set_state(f"Separate window · PID {wm.pid}{who}", "info")
         elif wm.pid is not None:
             if self._finding_window:
-                self.app_state.set_state("Starting…", "warn")
+                self.app_state.set_state("Waiting for its next window…" if self._search_is_refind else "Starting…", "warn")
+            elif self._app_note:  # e.g. "Application crashed" while Windows' crash message keeps it alive
+                self.app_state.set_state(*self._app_note)
             else:
                 self.app_state.set_state(f"Running · window not placed · PID {wm.pid}{who}", "info")
         elif self._app_note:
@@ -691,6 +727,7 @@ class MainWindow(QMainWindow):
         self._find_cancel = threading.Event()
         cancel = self._find_cancel
         self._finding_window = True
+        self._search_is_refind = tree_only
 
         def finished() -> None:
             if cancel is self._find_cancel:
@@ -711,11 +748,18 @@ class MainWindow(QMainWindow):
             on_finished=finished,
         )
 
+    @staticmethod
+    def _crash_note(message: str) -> Optional[tuple[str, str]]:
+        return ("Application crashed", "err") if "crashed" in message else None
+
     def _on_find_error(self, message: str) -> None:
         wm = self.window_manager
+        crashed = self._crash_note(message)
         if not wm.is_running:  # it never showed a window and is gone: the launch failed
             wm.pid = None
-            self._app_note = ("Launch failed", "err")
+            self._app_note = crashed or ("Launch failed", "err")
+        elif crashed:  # still alive while Windows shows its crash message: Stop app stays available
+            self._app_note = crashed
         self._update_controls()
         self._show_error(message)
 
@@ -741,12 +785,25 @@ class MainWindow(QMainWindow):
             return "separate"
         return None
 
+    def bring_to_front(self) -> None:
+        """Another copy of the bridge was started: show this one instead."""
+        if self.isMinimized():
+            self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
     def restart_as_admin(self) -> None:
         if self._session_dirty():
-            answer = QMessageBox.question(self, APP_NAME, "Unpublished results will be lost. Restart anyway?")
+            self._autosave_now()
+            answer = QMessageBox.question(
+                self, APP_NAME, "Restart as administrator? The unpublished results are saved and offered again after the restart."
+            )
             if answer != QMessageBox.StandardButton.Yes:
                 return
         extra = ["--demo"] if self.demo and "--demo" not in sys.argv else []
+        if "--after-restart" not in sys.argv:
+            extra.append("--after-restart")  # the new copy waits for this one to close
         if run_as.restart_self_as_admin(extra):
             self._force_close = True
             self.close()
@@ -944,9 +1001,16 @@ class MainWindow(QMainWindow):
             elif wm.launched_process_alive:  # e.g. a popped-out window closed: Stop must still work
                 log.info("Application window was closed (the application is still running)")
             else:  # whatever else runs under the same name (a copy the tester started) is not ours
-                log.info("Application window was closed")
+                code = run_as.handle_exit_code(wm.process.handle) if wm.process else None
                 wm.pid = None
-                self._app_note = ("Application closed", "idle")
+                if code not in (None, 0):  # it did not close normally: say so instead of a silent "Not running"
+                    message = describe_exit(code, "while it was in use")
+                    log.warning("%s", message)
+                    self._app_note = ("Application crashed", "err") if "crashed" in message else ("Application closed", "warn")
+                    QTimer.singleShot(0, lambda m=message: QMessageBox.warning(self, APP_NAME, m))
+                else:
+                    log.info("Application window was closed")
+                    self._app_note = ("Application closed", "idle")
             self._update_controls()
         elif wm.pid is not None and not wm.hwnd and not self._finding_window:
             # Started, but no window is (or will be) placed: notice when it exits ("Launch only",
@@ -957,7 +1021,7 @@ class MainWindow(QMainWindow):
                 if not wm.is_running:
                     log.info("The application has exited")
                     wm.pid = None
-                    self._app_note = ("Application closed", "idle")
+                    self._app_note = self._app_note or ("Application closed", "idle")
                     self._update_controls()
         if self._saving_recording:
             pass  # being written; don't save it a second time
@@ -979,10 +1043,18 @@ class MainWindow(QMainWindow):
                 and not self.rec_pill.isHidden() and self.rec_pill.property("kind") == "rec")
 
     def _on_refind_error(self, message: str) -> None:
+        # This search started because the window in use disappeared - word the exit that way.
+        message = message.replace("before showing its window", "while it was in use")
         log.info("No further application window: %s", message)
+        crashed = self._crash_note(message)
         if not self.window_manager.is_running:
             self.window_manager.pid = None
-            self._app_note = ("Application closed", "idle")
+            self._app_note = crashed or ("Application closed", "idle")
+        elif crashed:
+            self._app_note = crashed
+        if crashed:
+            self._update_controls()
+            QMessageBox.warning(self, APP_NAME, message)
         self._update_controls()
 
     # ===================================================== ADO: browse
@@ -1021,27 +1093,124 @@ class MainWindow(QMainWindow):
 
     def open_point(self, point: TestPoint) -> None:
         if self.session and self.session.point.id == point.id:
+            if self.session_published or self._session_dirty():
+                self.new_run()  # clicking the open test again = run it again
             return
         if self._session_dirty():
-            answer = QMessageBox.question(
-                self, APP_NAME, f"Discard the unpublished results for TC {self.session.point.test_case_id}?"
-            )
-            if answer != QMessageBox.StandardButton.Yes:
+            box = QMessageBox(QMessageBox.Icon.Question, APP_NAME,
+                              f"TC {self.session.point.test_case_id} has unpublished results.", parent=self)
+            box.setInformativeText("Keep them saved on this computer (offered again when you reopen that test), or discard them?")
+            keep = box.addButton("Keep saved", QMessageBox.ButtonRole.AcceptRole)
+            discard = box.addButton("Discard", QMessageBox.ButtonRole.DestructiveRole)
+            box.addButton(QMessageBox.StandardButton.Cancel)
+            box.exec()
+            if box.clickedButton() is keep:
+                self._autosave_now()
+            elif box.clickedButton() is discard:
+                self._autosave_timer.stop()
+                autosave.discard(self.autosave_dir, self.session.point.id)
+            else:
                 self.explorer.select_point(self.session.point.id)
                 return
         self.statusBar().showMessage(f"Loading steps for TC {point.test_case_id}…")
         self._run_task(self.ado_client.load_session, point, on_success=self._on_session_loaded, on_error=self._on_ado_error)
 
-    def _on_session_loaded(self, session: TestSession) -> None:
-        carried = self.loose_evidence if self.session is None else []
+    def new_run(self) -> None:
+        """Run the open test again from the beginning (fresh steps from Azure DevOps)."""
+        if self.session is None or self.ado_client is None:
+            return
+        session = self.session
+        if self._session_dirty():
+            text = (f"Start TC {session.point.test_case_id} again from the beginning?\n\n"
+                    f"The current results ({session.done_count} of {len(session.steps)} steps marked) "
+                    "have not been published and will be discarded. Evidence files stay in the evidence folder.")
+        elif self.session_published:
+            text = f"Start a new run of TC {session.point.test_case_id}? The published result stays in Azure DevOps."
+        else:
+            text = f"Reload TC {session.point.test_case_id} from Azure DevOps?"
+        if QMessageBox.question(self, APP_NAME, text) != QMessageBox.StandardButton.Yes:
+            return
+        self._autosave_timer.stop()
+        autosave.discard(self.autosave_dir, session.point.id)
+        self.statusBar().showMessage(f"Starting a new run of TC {session.point.test_case_id}…")
+        self._run_task(
+            self.ado_client.load_session, session.point,
+            on_success=lambda fresh: self._on_session_loaded(fresh, fresh_run=True),
+            on_error=self._on_ado_error,
+        )
+
+    def _on_session_loaded(self, session: TestSession, saved: Optional[dict[str, Any]] = None,
+                           fresh_run: bool = False) -> None:
+        """Show a freshly loaded test. ``saved``: autosaved results to put back (already confirmed)."""
+        self._autosave_timer.stop()
+        carried = self.loose_evidence if self.session is None else []  # (a new run starts without the old evidence)
         self.session = session
         self.session.evidence.extend(carried)
         self.loose_evidence = []
         self.session_published = False
+        if saved is None and not fresh_run:
+            found = autosave.find(self.autosave_dir, session.point.id)
+            if found is not None:
+                answer = QMessageBox.question(
+                    self, APP_NAME, f"Restore the unpublished results of this test?\n\n{autosave.summary(found)}",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
+                if answer == QMessageBox.StandardButton.Yes:
+                    saved = found
+                else:
+                    autosave.discard(self.autosave_dir, session.point.id)
+        notes = autosave.apply(session, saved) if saved else []
         self.runner.load(session)
         self.publish_panel.reset()
+        if saved:
+            self.publish_panel.comment_edit.setPlainText(saved.get("result_comment") or "")
+            self.publish_panel.show_bugs(session.bugs)
+            log.info("Restored the unpublished results of TC %s", session.point.test_case_id)
+            for note in notes:
+                log.warning("%s", note)
         self._refresh_session_views()
         log.info("Loaded TC %s '%s' (%d steps)", session.point.test_case_id, session.point.title, len(session.steps))
+
+    # ------------------------------------------------------------ autosave
+    def _schedule_autosave(self) -> None:
+        if self.session is not None:
+            self._autosave_timer.start()  # restarts: written once typing pauses
+
+    def _autosave_now(self) -> None:
+        self._autosave_timer.stop()
+        if self.session is None:
+            return
+        if self.session_published or not self._session_dirty():
+            autosave.discard(self.autosave_dir, self.session.point.id)
+            return
+        try:
+            autosave.save(self.autosave_dir, self.session, self.publish_panel.comment_edit.toPlainText())
+        except OSError as exc:
+            log.warning("Could not save the unpublished results: %s", exc)
+
+    def _offer_saved_results(self) -> None:
+        """At start-up: offer the most recent unpublished results that were saved."""
+        if self.session is not None or self.ado_client is None:
+            return
+        found = autosave.all_saved(self.autosave_dir)
+        if not found:
+            return
+        latest = found[0]
+        more = f"\n\n({len(found) - 1} other test(s) also have saved results - they are offered when you open them.)" if len(found) > 1 else ""
+        answer = QMessageBox.question(
+            self, APP_NAME,
+            f"Unpublished results from an earlier session were found:\n\n{autosave.summary(latest)}\n\nRestore them now?{more}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return  # kept: offered again when that test is opened
+        point = autosave.point_of(latest)
+        self.statusBar().showMessage(f"Restoring TC {point.test_case_id}…")
+        self._run_task(
+            self.ado_client.load_session, point,
+            on_success=lambda session: self._on_session_loaded(session, latest),
+            on_error=self._on_ado_error,
+        )
 
     def _session_dirty(self) -> bool:
         return bool(self.session and not self.session_published and (self.session.done_count or self.session.evidence))
@@ -1059,12 +1228,13 @@ class MainWindow(QMainWindow):
         self._refresh_session_views()
         if outcome == PASSED:
             self.runner.advance()
-        elif outcome == FAILED:
+        elif outcome == FAILED or outcome in NEEDS_REASON:
             self.runner.cards[index].comment_edit.setFocus()
 
     def _on_step_comment(self, index: int, text: str) -> None:
         if self.session and 0 <= index < len(self.session.steps):
             self.session.steps[index].comment = text.strip()
+            self._schedule_autosave()
 
     def _shortcut_step(self, outcome: str) -> None:
         if self.session and self.runner.current >= 0:
@@ -1077,6 +1247,7 @@ class MainWindow(QMainWindow):
         self.evidence_panel.set_steps([(st.number, st.action) for st in self.session.steps] if self.session else [])
         self.publish_panel.show_suggestion(self.session.suggested_outcome() if self.session else None)
         self._update_controls()
+        self._schedule_autosave()
 
     # ===================================================== explorer
     def _set_explorer_visible(self, visible: bool) -> None:
@@ -1121,6 +1292,36 @@ class MainWindow(QMainWindow):
             self._show_error(f"Screenshot failed: {exc}")
             return
         self._add_evidence(EvidenceItem(path, "screenshot", number, path_ref))
+
+    def add_evidence_files(self) -> None:
+        """Add existing files (e.g. the application's GeneralException.log) as evidence for the current step.
+
+        A copy goes into the evidence folder, so the file uploaded is the one seen now even if the
+        application keeps writing to the original."""
+        step_index = self.runner.current if self.session else None
+        number, path_ref = self._step_ref(step_index)
+        start = str(Path(self.exe_path).parent) if self.exe_path else str(Path.home())
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, f"Add files as evidence{f' for step {number}' if number else ''}", start, "All files (*)"
+        )
+        if not paths:
+            return
+        self.recorder.output_dir.mkdir(parents=True, exist_ok=True)
+        problems = []
+        for source in map(Path, paths):
+            target = self.recorder.output_dir / f"{self._evidence_name(f'step{number}' if number else 'file')}_{source.name}"
+            try:
+                if source.stat().st_size > 100 * 1024 * 1024:
+                    problems.append(f"{source.name}: over the 100 MB attachment limit")
+                    continue
+                shutil.copy2(source, target)
+            except OSError as exc:
+                problems.append(f"{source.name}: {exc}")
+                continue
+            self._add_evidence(EvidenceItem(target, "file", number, path_ref))
+            log.info("Added %s as evidence for %s", source.name, f"step {number}" if number else "the whole test")
+        if problems:
+            QMessageBox.warning(self, APP_NAME, "Not added:\n" + "\n".join(problems))
 
     def _warn_not_captured(self, what: str, reason: str, parent: Optional[QWidget] = None) -> None:
         log.warning("%s not saved: %s", what, reason)
@@ -1304,10 +1505,29 @@ class MainWindow(QMainWindow):
                 "Not every step has a result yet.\nMark the remaining steps, or pick an outcome explicitly.",
             )
             return
-        unmarked = sum(1 for s in session.steps if s.outcome == UNSPECIFIED)
-        if outcome == PASSED and unmarked:
-            answer = QMessageBox.question(self, APP_NAME, f"{unmarked} step(s) have no result. Publish as Passed anyway?")
-            if answer != QMessageBox.StandardButton.Yes:
+        missing = session.steps_missing_reason
+        if missing:
+            listed = ", ".join(f"{s.number} ({STEP_LABELS[s.outcome]})" for s in missing[:8]) + ("…" if len(missing) > 8 else "")
+            QMessageBox.information(
+                self, APP_NAME, f"Write the reason for every Blocked or Not run step before publishing.\n\nMissing: step {listed}"
+            )
+            self.runner.set_current(session.steps.index(missing[0]))
+            self.runner.cards[self.runner.current].comment_edit.setFocus()
+            return
+        unmarked = session.unmarked_steps
+        if unmarked:
+            numbers = ", ".join(str(s.number) for s in unmarked[:12]) + ("…" if len(unmarked) > 12 else "")
+            box = QMessageBox(QMessageBox.Icon.Warning, APP_NAME,
+                              f"Only {session.done_count} of {len(session.steps)} steps are marked.", parent=self)
+            box.setInformativeText(
+                f"Not marked: step {numbers}.\n\nPublish as {outcome} anyway? Steps without a result are "
+                "published without one - mark steps you could not execute as Blocked or Not run (with the reason)."
+            )
+            publish_btn = box.addButton(f"Publish as {outcome}", QMessageBox.ButtonRole.AcceptRole)
+            box.addButton("Go to first unmarked step", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            if box.clickedButton() is not publish_btn:
+                self.runner.set_current(session.steps.index(unmarked[0]))
                 return
 
         if outcome == FAILED and not session.bugs:
@@ -1361,6 +1581,7 @@ class MainWindow(QMainWindow):
 
     def _on_published(self, session: TestSession, report: dict[str, Any]) -> None:
         self.explorer.set_point_outcome(session.point.id, report["outcome"])
+        autosave.discard(self.autosave_dir, session.point.id)  # published: nothing left to restore
         if session is not self.session:  # another test was opened while this one was being published
             log.info("Published %s for TC %s (run %s)", report["outcome"], session.point.test_case_id, report["run_id"])
             self.statusBar().showMessage(f"TC {session.point.test_case_id} published as {report['outcome']} (run {report['run_id']})")
@@ -1425,7 +1646,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, APP_NAME, "Azure DevOps is not configured - see config.yaml.")
             return
         if self.session and step_index is not None:
-            self._on_step_comment(step_index, self.runner.cards[step_index].comment_edit.text())
+            self._on_step_comment(step_index, self.runner.cards[step_index].comment_text())
 
         dialog = BugDialog(self._new_bug_report(step_index), self.bug_meta, self.recorder.output_dir / "bug_drafts", self)
 
@@ -1506,8 +1727,14 @@ class MainWindow(QMainWindow):
 
     # ============================================================ shutdown
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self._session_dirty():
+            self._autosave_now()  # offered again at the next start
         if self._session_dirty() and not self._force_close:
-            answer = QMessageBox.question(self, APP_NAME, "There are unpublished results. Quit anyway?")
+            answer = QMessageBox.question(
+                self, APP_NAME,
+                "There are unpublished results. They are saved on this computer and offered again when you "
+                "start MAS-QA-Bridge.\n\nQuit now?",
+            )
             if answer != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
@@ -1564,6 +1791,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--demo", action="store_true", help="offline demo with sample Azure DevOps data")
     parser.add_argument("--config", type=Path, default=CONFIG_PATH, help="path to config.yaml")
     parser.add_argument("--self-test", action="store_true", help="check the installation (no window) and exit")
+    parser.add_argument("--after-restart", action="store_true", help=argparse.SUPPRESS)  # restarted as administrator
     args, qt_args = parser.parse_known_args(argv)
 
     if args.self_test:
@@ -1575,6 +1803,25 @@ def main(argv: Optional[list[str]] = None) -> int:
     app = QApplication([sys.argv[0], *qt_args])
     app.setApplicationName(APP_NAME)
     install_excepthook()
+
+    from single_instance import SingleInstance, instance_key
+
+    instance = SingleInstance(instance_key(args.demo))
+    # After "Restart as administrator" the previous copy is still closing: give it a moment.
+    if not instance.claim(wait_seconds=15 if args.after_restart else 0):
+        if instance.notify_other():
+            log.info("MAS-QA-Bridge is already open - brought it to the front")
+            return 0
+        answer = QMessageBox.question(
+            None, APP_NAME,
+            "MAS-QA-Bridge is already open (perhaps as administrator), but it could not be brought "
+            "to the front.\n\nOpen another copy anyway? Two copies drive the same application and "
+            "write evidence side by side.",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return 0
+    else:
+        instance.listen()
 
     client = None
     if args.demo:
@@ -1588,6 +1835,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         QMessageBox.critical(None, f"{APP_NAME} - settings file problem", str(exc))
         return 2
     window = MainWindow(config, ado_client=client, demo=args.demo)
+    instance.activated.connect(window.bring_to_front)
+    app.aboutToQuit.connect(instance.release)
     if args.demo:
         from demo_data import DemoAppWidget
 

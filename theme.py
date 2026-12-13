@@ -27,6 +27,7 @@ OUTCOME_COLORS = {
     "Failed": COLORS["fail"],
     "Blocked": COLORS["blocked"],
     "NotApplicable": COLORS["na"],
+    "NotExecuted": COLORS["na"],
     "Unspecified": "#4b5260",
 }
 
@@ -78,13 +79,17 @@ QPushButton#publish:disabled {{ background: #2b3a55; border-color: #2b3a55; colo
 
 QToolButton#stepPass:checked {{ background: {pass}; border-color: {pass}; color: white; }}
 QToolButton#stepFail:checked {{ background: {fail}; border-color: {fail}; color: white; }}
-QToolButton#stepPass, QToolButton#stepFail, QToolButton#stepShot {{ padding: 3px 8px; min-width: 22px; }}
+QToolButton#stepPass, QToolButton#stepFail, QToolButton#stepShot, QToolButton#stepMore {{ padding: 3px 8px; min-width: 22px; }}
 
 /* ---------- step cards ---------- */
 QFrame#stepCard {{ background: {panel_alt}; border: 1px solid {border}; border-radius: 8px; }}
 QFrame#stepCard[current="true"] {{ border: 1px solid {accent}; }}
 QFrame#stepCard[outcome="Passed"] {{ border-left: 4px solid {pass}; }}
 QFrame#stepCard[outcome="Failed"] {{ border-left: 4px solid {fail}; }}
+QFrame#stepCard[outcome="Blocked"] {{ border-left: 4px solid {blocked}; }}
+QFrame#stepCard[outcome="NotExecuted"] {{ border-left: 4px solid {na}; }}
+QToolButton#stepMore[marked="true"] {{ background: {blocked}; border-color: {blocked}; color: white; }}
+QToolButton#stepMore::menu-indicator {{ image: none; width: 0; }}
 QLabel#stepNo {{
     background: {bg}; border-radius: 11px; min-width: 22px; max-width: 22px;
     min-height: 22px; max-height: 22px; qproperty-alignment: AlignCenter; font-weight: 700; color: {muted};

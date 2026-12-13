@@ -15,6 +15,10 @@ from typing import Optional
 UNSPECIFIED = "Unspecified"
 PASSED = "Passed"
 FAILED = "Failed"
+BLOCKED = "Blocked"  # could not be executed because of something outside the step (reason required)
+NOT_RUN = "NotExecuted"  # deliberately not executed this time (reason required)
+NEEDS_REASON = (BLOCKED, NOT_RUN)
+STEP_LABELS = {PASSED: "Passed", FAILED: "Failed", BLOCKED: "Blocked", NOT_RUN: "Not run", UNSPECIFIED: "Not marked"}
 
 
 def utc_now() -> datetime:
@@ -53,7 +57,7 @@ class TestStep:
 @dataclass
 class EvidenceItem:
     path: Path
-    kind: str  # "screenshot" | "recording"
+    kind: str  # "screenshot" | "recording" | "file" (an existing file the tester added, e.g. a log)
     step_number: Optional[int] = None
     step_action_path: Optional[str] = None
     attach: bool = True
@@ -99,12 +103,24 @@ class TestSession:
             step.comment = comment
 
     def suggested_outcome(self) -> Optional[str]:
-        """Failed if any step failed, Passed if all passed, otherwise undecided."""
+        """Failed if any step failed, else Blocked if any step was blocked, Passed if all passed,
+        otherwise undecided (the tester picks)."""
         if any(s.outcome == FAILED for s in self.steps):
             return FAILED
+        if any(s.outcome == BLOCKED for s in self.steps):
+            return BLOCKED
         if self.steps and all(s.outcome == PASSED for s in self.steps):
             return PASSED
         return None
+
+    @property
+    def unmarked_steps(self) -> list[TestStep]:
+        return [s for s in self.steps if s.outcome == UNSPECIFIED]
+
+    @property
+    def steps_missing_reason(self) -> list[TestStep]:
+        """Blocked / Not run steps whose reason has not been written yet."""
+        return [s for s in self.steps if s.outcome in NEEDS_REASON and not s.comment.strip()]
 
     def attachments(self) -> list[EvidenceItem]:
         return [e for e in self.evidence if e.attach and e.path.exists()]

@@ -33,6 +33,7 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QSizePolicy,
     QToolButton,
     QTreeWidget,
@@ -41,7 +42,9 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from qa_session import FAILED, PASSED, UNSPECIFIED, EvidenceItem, TestPoint, TestSession
+from qa_session import (
+    BLOCKED, FAILED, NEEDS_REASON, NOT_RUN, PASSED, STEP_LABELS, UNSPECIFIED, EvidenceItem, TestPoint, TestSession,
+)
 from theme import OUTCOME_COLORS
 
 OUTCOME_CHOICES = ["Auto (from steps)", "Passed", "Failed", "Blocked", "NotApplicable"]
@@ -282,6 +285,37 @@ class TestExplorer(QFrame):
 
 
 # ----------------------------------------------------------------------------
+class GrowingTextEdit(QPlainTextEdit):
+    """Multi-line box that grows with its text (2 to ``max_lines`` lines, then scrolls)."""
+
+    def __init__(self, max_lines: int = 8, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.max_lines = max_lines
+        self.setTabChangesFocus(True)  # Tab moves on, as in the one-line box it replaces
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.document().documentLayout().documentSizeChanged.connect(lambda *_: self._fit())
+        self._fit()
+
+    def _fit(self) -> None:
+        line = self.fontMetrics().lineSpacing()
+        lines = max(2, min(self.max_lines, int(self.document().size().height()) or 1))
+        margins = self.contentsMargins()
+        frame = int(self.document().documentMargin() * 2) + margins.top() + margins.bottom() + 4
+        self.setFixedHeight(lines * line + frame)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        self._fit()  # re-wrapping at a new width changes the line count
+
+
+_REASON_PROMPTS = {
+    FAILED: "Actual result - what happened instead (several lines are fine)…",
+    BLOCKED: "Why is this step blocked? (required)",
+    NOT_RUN: "Why was this step not run? (required)",
+}
+
+
 class StepCard(QFrame):
     outcome_clicked = pyqtSignal(int, str)
     comment_edited = pyqtSignal(int, str)
@@ -297,8 +331,8 @@ class StepCard(QFrame):
         self.setProperty("outcome", UNSPECIFIED)
 
         grid = QHBoxLayout(self)
-        grid.setContentsMargins(10, 8, 10, 8)
-        grid.setSpacing(10)
+        grid.setContentsMargins(8, 6, 8, 6)
+        grid.setSpacing(8)
         badge = QLabel(str(number))
         badge.setObjectName("stepNo")
         grid.addWidget(badge, alignment=Qt.AlignmentFlag.AlignTop)
@@ -317,11 +351,11 @@ class StepCard(QFrame):
             expected_label.setObjectName("expected")
             expected_label.setWordWrap(True)
             body.addWidget(expected_label)
-        self.comment_edit = QLineEdit()
-        self.comment_edit.setPlaceholderText("Actual result (why it failed)…")
+        self.comment_edit = GrowingTextEdit()
+        self.comment_edit.setPlaceholderText(_REASON_PROMPTS[FAILED])
         self.comment_edit.setVisible(False)
         # textChanged (not editingFinished): a refresh must never wipe what the tester is typing.
-        self.comment_edit.textChanged.connect(lambda text: self.comment_edited.emit(self.index, text))
+        self.comment_edit.textChanged.connect(lambda: self.comment_edited.emit(self.index, self.comment_edit.toPlainText()))
         self.bug_btn = QPushButton("🐞 Report bug for this step")
         self.bug_btn.setObjectName("bugLink")
         self.bug_btn.setVisible(False)
@@ -339,13 +373,26 @@ class StepCard(QFrame):
         self.pass_btn = self._tool("✓", "stepPass", "Pass this step (F5)", checkable=True)
         self.fail_btn = self._tool("✗", "stepFail", "Fail this step (F6)", checkable=True)
         self.shot_btn = self._tool("📷", "stepShot", "Screenshot for this step (F7)")
+        self.more_btn = self._tool("⊘", "stepMore", "Blocked (F8) or Not run - with a reason")
+        self.more_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        more = QMenu(self.more_btn)
+        self._more_actions = {}
+        for outcome in (BLOCKED, NOT_RUN):
+            action = more.addAction(STEP_LABELS[outcome], lambda o=outcome: self._toggle(o))
+            action.setCheckable(True)
+            self._more_actions[outcome] = action
+        self.more_btn.setMenu(more)
         self.pass_btn.clicked.connect(lambda: self._toggle(PASSED))
         self.fail_btn.clicked.connect(lambda: self._toggle(FAILED))
         self.shot_btn.clicked.connect(lambda: self.screenshot_clicked.emit(self.index))
         row.addWidget(self.pass_btn)
         row.addWidget(self.fail_btn)
-        row.addWidget(self.shot_btn)
         buttons.addLayout(row)
+        row2 = QHBoxLayout()  # two short rows keep the card narrow, so the step text gets the width
+        row2.setSpacing(4)
+        row2.addWidget(self.more_btn)
+        row2.addWidget(self.shot_btn)
+        buttons.addLayout(row2)
         self.shot_count = QLabel("")
         self.shot_count.setObjectName("muted")
         self.shot_count.setAlignment(Qt.AlignmentFlag.AlignRight)
@@ -374,11 +421,21 @@ class StepCard(QFrame):
         self.setProperty("outcome", outcome)
         self.pass_btn.setChecked(outcome == PASSED)
         self.fail_btn.setChecked(outcome == FAILED)
-        self.comment_edit.setVisible(outcome == FAILED)
+        for other, action in self._more_actions.items():
+            action.setChecked(outcome == other)
+        self.more_btn.setText("⊘ " + STEP_LABELS[outcome] if outcome in NEEDS_REASON else "⊘")
+        self.more_btn.setProperty("marked", outcome in NEEDS_REASON)
+        repolish(self.more_btn)
+        self.comment_edit.setVisible(outcome == FAILED or outcome in NEEDS_REASON)
+        if outcome in _REASON_PROMPTS:
+            self.comment_edit.setPlaceholderText(_REASON_PROMPTS[outcome])
         self.bug_btn.setVisible(outcome == FAILED)
-        if comment != self.comment_edit.text():
-            self.comment_edit.setText(comment)
+        if comment != self.comment_edit.toPlainText():
+            self.comment_edit.setPlainText(comment)
         repolish(self)
+
+    def comment_text(self) -> str:
+        return self.comment_edit.toPlainText()
 
     def set_current(self, current: bool) -> None:
         self.setProperty("current", current)
@@ -393,6 +450,7 @@ class StepRunner(QFrame):
     step_comment = pyqtSignal(int, str)
     screenshot_requested = pyqtSignal(int)
     bug_requested = pyqtSignal(int)
+    new_run_requested = pyqtSignal()
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -400,9 +458,18 @@ class StepRunner(QFrame):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 10, 12, 12)
         layout.setSpacing(6)
+        head = QHBoxLayout()
         title = QLabel("TEST RUNNER")
         title.setObjectName("panelTitle")
-        layout.addWidget(title)
+        self.new_run_btn = QToolButton()
+        self.new_run_btn.setText("↻ New run")
+        self.new_run_btn.setToolTip("Start this test again from the beginning (reloads its steps from Azure DevOps)")
+        self.new_run_btn.setEnabled(False)
+        self.new_run_btn.clicked.connect(self.new_run_requested)
+        head.addWidget(title)
+        head.addStretch()
+        head.addWidget(self.new_run_btn)
+        layout.addLayout(head)
 
         self.case_id = QLabel("")
         self.case_id.setObjectName("caseId")
@@ -416,26 +483,38 @@ class StepRunner(QFrame):
         layout.addWidget(self.case_title)
         layout.addWidget(self.meta)
 
-        progress_row = QHBoxLayout()
+        # One row: progress, "go to step", "next unmarked" - the steps get the rest of the column.
+        nav = QHBoxLayout()
         self.progress = QProgressBar()
         self.progress.setTextVisible(False)
         self.progress_label = QLabel("")
         self.progress_label.setObjectName("muted")
-        progress_row.addWidget(self.progress, stretch=1)
-        progress_row.addWidget(self.progress_label)
-        layout.addLayout(progress_row)
-        keys = QLabel("F5 pass · F6 fail · F7 screenshot · F9 record · Ctrl+↵ publish")
-        keys.setObjectName("muted")
-        keys.setStyleSheet("font-size: 11px;")
-        layout.addWidget(keys)
+        self.progress_label.setToolTip(
+            "Keys: F5 pass · F6 fail · F8 blocked · F7 screenshot · F9 record · Ctrl+G go to step · Ctrl+Enter publish"
+        )
+        self.goto = QSpinBox()
+        self.goto.setPrefix("Step ")
+        self.goto.setMinimum(1)
+        self.goto.setKeyboardTracking(False)  # jump on Enter / arrows, not on every digit typed
+        self.goto.setToolTip("Go to step (Ctrl+G, type the number, Enter)")
+        self.goto.valueChanged.connect(lambda number: self.go_to_number(number))
+        self.next_btn = QToolButton()
+        self.next_btn.setText("Next unmarked")
+        self.next_btn.setToolTip("Go to the next step without a result")
+        self.next_btn.clicked.connect(self.next_unmarked)
+        nav.addWidget(self.progress, stretch=1)
+        nav.addWidget(self.progress_label)
+        nav.addWidget(self.goto)
+        nav.addWidget(self.next_btn)
+        layout.addLayout(nav)
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.cards_host = QWidget()
         self.cards_layout = QVBoxLayout(self.cards_host)
-        self.cards_layout.setContentsMargins(0, 4, 14, 4)
-        self.cards_layout.setSpacing(6)
+        self.cards_layout.setContentsMargins(0, 2, 14, 2)
+        self.cards_layout.setSpacing(4)
         self.cards_layout.addStretch()
         self.scroll.setWidget(self.cards_host)
         layout.addWidget(self.scroll, stretch=1)
@@ -450,6 +529,7 @@ class StepRunner(QFrame):
             card.deleteLater()
         self.cards = []
         self.current = -1
+        self.new_run_btn.setEnabled(session is not None)
         if session is None:
             self.case_id.setText("")
             self.case_title.setText("Select a test point in the Test Explorer")
@@ -472,6 +552,10 @@ class StepRunner(QFrame):
             self.cards.append(card)
         if not session.steps:
             self.meta.setText(self.meta.text() + "  ·  (test case has no steps)")
+        self.goto.blockSignals(True)
+        self.goto.setMaximum(max(1, len(session.steps)))
+        self.goto.setValue(1)
+        self.goto.blockSignals(False)
         self.refresh()
         if self.cards:
             self.set_current(0)
@@ -502,6 +586,33 @@ class StepRunner(QFrame):
         self.current = index
         self.cards[index].set_current(True)
         self.scroll.ensureWidgetVisible(self.cards[index], 0, 40)
+        if self.session and index < len(self.session.steps):
+            self.goto.blockSignals(True)
+            self.goto.setValue(self.session.steps[index].number)
+            self.goto.blockSignals(False)
+
+    def go_to_number(self, number: int) -> None:
+        """Jump to the step shown as ``number`` (the number on its badge)."""
+        if not self.session:
+            return
+        for index, step in enumerate(self.session.steps):
+            if step.number == number:
+                self.set_current(index)
+                return
+
+    def next_unmarked(self) -> None:
+        if not self.session:
+            return
+        steps = self.session.steps
+        order = list(range(self.current + 1, len(steps))) + list(range(0, self.current + 1))
+        for index in order:
+            if steps[index].outcome == UNSPECIFIED:
+                self.set_current(index)
+                return
+
+    def focus_goto(self) -> None:
+        self.goto.setFocus()
+        self.goto.selectAll()
 
     def advance(self) -> None:
         if self.session and self.current < len(self.cards) - 1:
@@ -516,6 +627,7 @@ class EvidencePanel(QFrame):
     open_folder_requested = pyqtSignal()
     relink_requested = pyqtSignal(object, object)  # EvidenceItem, step index (or None = whole test)
     attach_existing_requested = pyqtSignal()
+    add_files_requested = pyqtSignal()
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -550,16 +662,23 @@ class EvidencePanel(QFrame):
         self.shot_btn = QPushButton("📷 Screenshot")
         self.shot_btn.setToolTip("Screenshot, linked to the current step (F7)")
         self.shot_btn.clicked.connect(self.screenshot_requested)
+        self.file_btn = QPushButton("📄 Add file…")
+        self.file_btn.setToolTip(
+            "Add existing files (a log such as GeneralException.log, an export, …) as evidence for the\n"
+            "current step. They are uploaded with the result when you publish."
+        )
+        self.file_btn.clicked.connect(self.add_files_requested)
         self.format_combo = QComboBox()
         self.format_combo.addItems(["MP4", "GIF"])
         self.format_combo.setToolTip("Recording format: MP4 is small and quick to save; GIF plays anywhere but is large and slow to save")
         row.addWidget(self.record_btn, stretch=1)
         row.addWidget(self.shot_btn, stretch=1)
+        row.addWidget(self.file_btn, stretch=1)
         row.addWidget(self.format_combo)
         layout.addLayout(row)
 
         self.list = QListWidget()
-        self.list.setMinimumHeight(72)
+        self.list.setMinimumHeight(44)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.list.setToolTip(
@@ -611,7 +730,7 @@ class EvidencePanel(QFrame):
         self.list.blockSignals(True)
         self.list.clear()
         for item in items:
-            icon = "📷" if item.kind == "screenshot" else "🎞"
+            icon = {"screenshot": "📷", "file": "📄"}.get(item.kind, "🎞")
             entry = QListWidgetItem(f"{icon}  {item.label}")
             entry.setData(Qt.ItemDataRole.UserRole, item)
             entry.setFlags(entry.flags() | Qt.ItemFlag.ItemIsUserCheckable)
