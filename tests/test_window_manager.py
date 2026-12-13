@@ -125,3 +125,134 @@ def test_a_reused_pid_is_not_ours():
     finally:
         older.kill()
         older.wait()
+
+
+class FakeDesktop:
+    """A z-ordered list of top-level windows (top-most first) with the Win32 calls keep_stacking uses."""
+
+    GW_HWNDPREV, GW_HWNDNEXT, GWL_EXSTYLE, WS_EX_TOPMOST, HWND_TOP = 3, 2, -20, 0x8, 0
+
+    def __init__(self, order, pids, foreground, rects=None):
+        self.order, self.pids, self.foreground = list(order), dict(pids), foreground
+        self.rects = rects or {}
+        self.moves = []
+
+    def GetForegroundWindow(self):
+        return self.foreground
+
+    def GetWindowThreadProcessId(self, hwnd):
+        return (1, self.pids[hwnd])
+
+    def GetWindow(self, hwnd, cmd):
+        i = self.order.index(hwnd)
+        j = i - 1 if cmd == self.GW_HWNDPREV else i + 1
+        return self.order[j] if 0 <= j < len(self.order) else 0
+
+    def GetTopWindow(self, _):
+        return self.order[0]
+
+    def IsWindow(self, hwnd):
+        return hwnd in self.order
+
+    def IsWindowVisible(self, hwnd):
+        return True
+
+    def IsIconic(self, hwnd):
+        return False
+
+    def GetWindowLong(self, hwnd, index):
+        return 0
+
+    def GetWindowRect(self, hwnd):
+        return self.rects.get(hwnd, (0, 0, 0, 0))
+
+    def GetWindowText(self, hwnd):
+        return f"window {hwnd}"
+
+    def SetWindowPos(self, hwnd, after, *rest):
+        self.moves.append((hwnd, after))
+        self.order.remove(hwnd)
+        self.order.insert(0 if after == self.HWND_TOP else self.order.index(after) + 1, hwnd)
+
+
+DASH, MAS, PROMPT, OTHER = 10, 20, 30, 40
+
+
+def _placed(monkeypatch, desktop, mode="align"):
+    monkeypatch.setattr(window_manager, "IS_WINDOWS", True)
+    for module in ("win32gui", "win32con", "win32process"):
+        monkeypatch.setattr(window_manager, module, desktop, raising=False)
+    monkeypatch.setattr(window_manager.os, "getpid", lambda: 1000)
+    wm = WindowManager()
+    wm.hwnd, wm.pid, wm.mode, wm._saved = MAS, 2000, mode, object()
+    return wm
+
+
+def test_clicking_the_dashboard_keeps_the_application_on_top(monkeypatch):
+    # The tester clicked the dashboard: it came forward and now covers the application.
+    desktop = FakeDesktop([DASH, OTHER, MAS], {DASH: 1000, MAS: 2000, OTHER: 3000}, foreground=DASH)
+    wm = _placed(monkeypatch, desktop)
+    assert wm.keep_stacking(DASH)
+    assert desktop.order[:2] == [MAS, DASH]  # directly above the dashboard
+    assert not wm.keep_stacking(DASH)  # already fine: nothing moves
+
+
+def test_the_application_goes_below_the_dashboards_own_popup(monkeypatch):
+    desktop = FakeDesktop([PROMPT, DASH, MAS], {PROMPT: 1000, DASH: 1000, MAS: 2000}, foreground=DASH)
+    wm = _placed(monkeypatch, desktop)
+    wm.keep_stacking(DASH, prompts=[PROMPT])
+    assert desktop.order == [PROMPT, MAS, DASH]
+
+
+def test_prompts_stay_above_the_application_after_it_is_clicked(monkeypatch):
+    # Dock mode: "Discard the unpublished results?" is open, the tester clicks the application.
+    desktop = FakeDesktop([MAS, PROMPT, DASH], {PROMPT: 1000, DASH: 1000, MAS: 2000}, foreground=MAS)
+    wm = _placed(monkeypatch, desktop, mode="dock")
+    assert wm.keep_stacking(DASH, prompts=[PROMPT])
+    assert desktop.order[0] == PROMPT
+
+
+def test_nothing_moves_while_another_program_is_in_use(monkeypatch):
+    desktop = FakeDesktop([OTHER, DASH, MAS], {DASH: 1000, MAS: 2000, OTHER: 3000}, foreground=OTHER)
+    wm = _placed(monkeypatch, desktop)
+    assert not wm.keep_stacking(DASH)
+    assert desktop.moves == []
+
+
+REGION = {"left": 100, "top": 100, "width": 400, "height": 300}
+
+
+def test_capture_allowed_when_the_application_fills_the_area(monkeypatch):
+    desktop = FakeDesktop([MAS, DASH], {DASH: 1000, MAS: 2000}, foreground=DASH,
+                          rects={MAS: (90, 90, 510, 410), DASH: (0, 0, 800, 600)})
+    wm = _placed(monkeypatch, desktop)
+    assert wm.capture_blocker(REGION) is None
+
+
+def test_capture_refused_when_another_window_covers_the_application(monkeypatch):
+    desktop = FakeDesktop([OTHER, MAS, DASH], {DASH: 1000, MAS: 2000, OTHER: 3000}, foreground=OTHER,
+                          rects={OTHER: (300, 300, 700, 700), MAS: (90, 90, 510, 410), DASH: (0, 0, 800, 600)})
+    wm = _placed(monkeypatch, desktop)
+    assert "covers the application" in wm.capture_blocker(REGION)
+
+
+def test_capture_refused_when_the_dashboard_is_in_front(monkeypatch):
+    desktop = FakeDesktop([DASH, MAS], {DASH: 1000, MAS: 2000}, foreground=DASH,
+                          rects={MAS: (90, 90, 510, 410), DASH: (0, 0, 800, 600)})
+    wm = _placed(monkeypatch, desktop)
+    assert "dashboard" in wm.capture_blocker(REGION)
+
+
+def test_capture_allows_the_applications_own_dialog(monkeypatch):
+    dialog = 21
+    desktop = FakeDesktop([dialog, MAS, DASH], {DASH: 1000, MAS: 2000, dialog: 2000}, foreground=dialog,
+                          rects={dialog: (200, 200, 400, 300), MAS: (90, 90, 510, 410), DASH: (0, 0, 800, 600)})
+    wm = _placed(monkeypatch, desktop)
+    assert wm.capture_blocker(REGION) is None
+
+
+def test_capture_refused_without_an_application_window(monkeypatch):
+    desktop = FakeDesktop([DASH], {DASH: 1000}, foreground=DASH)
+    wm = _placed(monkeypatch, desktop)
+    wm.hwnd = None
+    assert "not open" in wm.capture_blocker(REGION)

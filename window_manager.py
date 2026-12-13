@@ -809,6 +809,130 @@ class WindowManager:
             except pywintypes.error:
                 pass  # needs AttachThreadInput for some apps; clicking inside works regardless
 
+    # -------------------------------------------------------------- stacking
+    _SWP_ZORDER_ONLY = 0x0001 | 0x0002 | 0x0010  # SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+
+    @staticmethod
+    def _is_above(upper: int, lower: int, limit: int = 5000) -> bool:
+        """``upper`` is higher than ``lower`` in the z-order (walks up from ``lower``)."""
+        try:
+            hwnd = win32gui.GetWindow(lower, win32con.GW_HWNDPREV)
+            for _ in range(limit):
+                if not hwnd:
+                    return False
+                if hwnd == upper:
+                    return True
+                hwnd = win32gui.GetWindow(hwnd, win32con.GW_HWNDPREV)
+        except pywintypes.error:
+            pass
+        return False
+
+    def _app_pids(self) -> set[int]:
+        """Cheap set of the application's PIDs (no process scan): launched process + window owner."""
+        return {p for p in (self.pid, self.window_pid) if p}
+
+    def keep_stacking(self, dashboard_hwnd: int, prompts: Sequence[int] = ()) -> bool:
+        """Keep the windows in a usable order while the application is placed over the dashboard.
+
+        * The dashboard's own prompts (message boxes, dialogs) stay above the application, also
+          after the tester clicked the application (Dock and Align modes).
+        * Align mode: while the dashboard is in use, the application stays directly above it -
+          clicking the dashboard must never bury the application behind it.
+
+        Only the stacking order changes (nothing is activated, moved or resized), and only while the
+        dashboard or the application is the window in use. Returns True when something was moved.
+        Called often (a 100 ms timer), so it only reads the z-order unless something is wrong."""
+        if not (IS_WINDOWS and self._saved and self.mode in ("align", "dock") and self.window_exists()):
+            return False
+        changed = False
+        try:
+            foreground = win32gui.GetForegroundWindow()
+            fg_pid = win32process.GetWindowThreadProcessId(foreground)[1] if foreground else 0
+            ours = fg_pid == os.getpid()
+            if not (ours or fg_pid in self._app_pids()):
+                return False  # another program is in use: leave every window where it is
+            for prompt in prompts:
+                if prompt and win32gui.IsWindowVisible(prompt) and self._is_above(self.hwnd, prompt):
+                    win32gui.SetWindowPos(prompt, win32con.HWND_TOP, 0, 0, 0, 0, self._SWP_ZORDER_ONLY)
+                    changed = True
+            if (self.mode == "align" and ours and not win32gui.IsIconic(dashboard_hwnd)
+                    and not win32gui.IsIconic(self.hwnd) and not self._is_above(self.hwnd, dashboard_hwnd)):
+                # Directly above the dashboard - below its own popups and prompts, which stay on top.
+                above = win32gui.GetWindow(dashboard_hwnd, win32con.GW_HWNDPREV)
+                if above and win32gui.GetWindowLong(above, win32con.GWL_EXSTYLE) & win32con.WS_EX_TOPMOST:
+                    above = 0  # never slot it among always-on-top windows (it would become one)
+                win32gui.SetWindowPos(self.hwnd, above or win32con.HWND_TOP, 0, 0, 0, 0, self._SWP_ZORDER_ONLY)
+                changed = True
+        except pywintypes.error as exc:
+            log.debug("keep_stacking failed: %s", exc)
+        return changed
+
+    # ----------------------------------------------------- what is on screen
+    @staticmethod
+    def _top_level_stack() -> list[tuple[int, tuple[int, int, int, int]]]:
+        """Visible top-level windows with their rectangles, top-most first."""
+        stack = []
+        try:
+            hwnd = win32gui.GetTopWindow(0)
+            while hwnd:
+                try:
+                    if win32gui.IsWindowVisible(hwnd) and not win32gui.IsIconic(hwnd) and not _is_cloaked(hwnd):
+                        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+                        if right > left and bottom > top:
+                            stack.append((hwnd, (left, top, right, bottom)))
+                except pywintypes.error:
+                    pass
+                hwnd = win32gui.GetWindow(hwnd, win32con.GW_HWNDNEXT)
+        except pywintypes.error:
+            pass
+        return stack
+
+    @staticmethod
+    def windows_at(points: Sequence[tuple[int, int]],
+                   stack: Sequence[tuple[int, tuple[int, int, int, int]]]) -> list[Optional[int]]:
+        """For each point, the top-most window of ``stack`` (top-most first) that contains it."""
+        found: list[Optional[int]] = []
+        for x, y in points:
+            found.append(next((h for h, (l, t, r, b) in stack if l <= x < r and t <= y < b), None))
+        return found
+
+    def capture_blocker(self, region: dict[str, int]) -> Optional[str]:
+        """None when the application's own windows fill the capture ``region`` (physical pixels);
+        otherwise why a capture of it would not show the application.
+
+        Thread-safe enough for the recorder's capture thread (read-only Win32 calls). Windows of the
+        application's own process count, so its dialogs and error messages are fine to capture -
+        unlike WindowFromPoint, a disabled main form (behind its own modal dialog) still counts."""
+        if not IS_WINDOWS:
+            return None
+        hwnd = self.hwnd
+        if not (hwnd and win32gui.IsWindow(hwnd)):
+            return "the application window is not open"
+        if win32gui.IsIconic(hwnd):
+            return "the application is minimised"
+        left, top = region.get("left", 0), region.get("top", 0)
+        width, height = region.get("width", 0), region.get("height", 0)
+        points = [(left + int(width * fx), top + int(height * fy)) for fy in (0.1, 0.5, 0.9) for fx in (0.1, 0.5, 0.9)]
+        app = self._app_pids()
+        for owner in dict.fromkeys(self.windows_at(points, self._top_level_stack())):
+            if owner is None:
+                return "part of the area shows no window"
+            try:
+                pid = win32process.GetWindowThreadProcessId(owner)[1]
+            except pywintypes.error:
+                continue
+            if pid in app:
+                continue
+            if pid == os.getpid():
+                return "the dashboard itself covers the application"
+            try:
+                name = psutil.Process(pid).name()
+            except psutil.Error:
+                name = f"process {pid}"
+            title = win32gui.GetWindowText(owner)[:60]
+            return f"another window covers the application: '{title}' ({name})" if title else f"{name} covers the application"
+        return None
+
     # --------------------------------------------------------------- release
     def raise_over_dashboard(self) -> None:
         """Align mode: bring the application back above the dashboard (it is a separate top-level window)."""

@@ -58,7 +58,7 @@ app:
 
 evidence:
   output_dir: "temp_evidence"            # relative to the project folder
-  format: "GIF"                          # GIF | MP4 (default recording format)
+  format: "MP4"                          # MP4 | GIF (default recording format; GIF is far larger and slower to save)
   fps: 8
   max_seconds: 180                       # capture auto-stops after this
   max_width: 1280                        # frames are downscaled to this width

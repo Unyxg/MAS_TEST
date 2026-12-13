@@ -99,7 +99,7 @@ def _fake_recorder(window, tmp_path, monkeypatch, recording=True):
     monkeypatch.setattr(type(recorder), "is_recording", property(lambda self: state["recording"]))
     monkeypatch.setattr(type(recorder), "elapsed", property(lambda self: 1.0))
 
-    def save(name=None):
+    def save(name=None, progress=None):
         state["recording"] = False
         saved.append(name)
         path = tmp_path / f"rec{len(saved)}.gif"
@@ -120,9 +120,9 @@ def test_watchdog_does_not_save_a_recording_publish_is_saving(window, tmp_path, 
     gate = threading.Event()
     real_save = window.recorder.stop_and_save_gif
 
-    def slow_save(name=None):
+    def slow_save(name=None, progress=None):
         gate.wait(5)  # the worker is still writing the file...
-        return real_save(name)
+        return real_save(name, progress)
 
     monkeypatch.setattr(window.recorder, "stop_and_save_gif", slow_save)
     monkeypatch.setattr(window.recorder, "stop_and_save_mp4", slow_save)
@@ -159,7 +159,7 @@ def test_f9_after_maximum_length_saves_instead_of_discarding(window, tmp_path, m
 def test_publish_goes_ahead_when_the_recording_cannot_be_saved(window, tmp_path, monkeypatch):
     _fake_recorder(window, tmp_path, monkeypatch)
 
-    def no_frames(name=None):
+    def no_frames(name=None, progress=None):
         raise RuntimeError("no frames captured")
 
     monkeypatch.setattr(window.recorder, "stop_and_save_gif", no_frames)
@@ -300,3 +300,25 @@ def test_align_follows_dashboard_minimise_and_restore(window, monkeypatch):
     monkeypatch.setattr(window, "isMinimized", lambda: False)
     window.changeEvent(QEvent(QEvent.Type.WindowStateChange))
     assert calls[1:] == [("minimised", False), "fit", "raise"]
+
+
+def test_badge_says_launch_failed_instead_of_starting(window, monkeypatch):
+    wm = window.window_manager
+    monkeypatch.setattr(type(wm), "is_running", property(lambda self: False))
+    wm.pid = 42
+    window._on_find_error("Target process exited before showing a window (exit code 1).")
+    assert wm.pid is None
+    assert window.app_state.text() == "Launch failed"
+
+
+def test_badge_notices_an_application_that_exited(window, monkeypatch):
+    wm = window.window_manager
+    alive = {"running": True}
+    monkeypatch.setattr(type(wm), "is_running", property(lambda self: alive["running"]))
+    wm.pid = 42  # e.g. "Launch only": started, no window placed
+    window._update_controls()
+    assert window.app_state.text().startswith("Running · window not placed")
+    alive["running"] = False
+    window._alive_checked_at = 0
+    window._on_watchdog()
+    assert wm.pid is None and window.app_state.text() == "Application closed"

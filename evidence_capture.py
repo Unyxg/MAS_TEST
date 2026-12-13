@@ -32,6 +32,14 @@ _mss_factory = getattr(mss, "MSS", None) or mss.mss
 # mss-style region in *physical* screen pixels: {"left", "top", "width", "height"}
 Region = dict[str, int]
 RegionProvider = Callable[[], Optional[Region]]
+# Called with the region before every capture: None = fine to capture, otherwise why not.
+FrameCheck = Callable[[Region], Optional[str]]
+# Called while a recording is written: (frames done, total frames).
+Progress = Callable[[int, int], None]
+
+
+class EvidenceBlocked(RuntimeError):
+    """The capture region does not show the application, so a capture would not be evidence."""
 
 
 class EvidenceRecorder:
@@ -51,8 +59,10 @@ class EvidenceRecorder:
         max_seconds: int = 180,
         jpeg_quality: int = 90,
         memory_budget_mb: int = 512,
+        frame_check: Optional[FrameCheck] = None,
     ) -> None:
         self.region_provider = region_provider
+        self.frame_check = frame_check
         self.output_dir = Path(output_dir)
         self.fps = fps
         self.max_width = max_width
@@ -67,6 +77,10 @@ class EvidenceRecorder:
         self._thread: Optional[threading.Thread] = None
         self._started_at: Optional[float] = None
         self._stopped_at: Optional[float] = None
+        self.skipped_frames = 0  # frames not recorded because the application was not visible
+        self._skipped_seconds = 0.0
+        self.blocked_reason: Optional[str] = None  # why the current frame is being skipped (None = recording)
+        self.last_blocked_reason: Optional[str] = None
 
     # ------------------------------------------------------------------ state
     @property
@@ -114,6 +128,19 @@ class EvidenceRecorder:
         with self._lock:
             self._frames = []
             self._frame_size = None
+        self.skipped_frames = 0
+        self._skipped_seconds = 0.0
+        self.blocked_reason = None
+        self.last_blocked_reason = None
+
+    def _blocked(self, region: Region) -> Optional[str]:
+        if self.frame_check is None:
+            return None
+        try:
+            return self.frame_check(region)
+        except Exception as exc:  # a broken check must not stop evidence capture
+            log.debug("Frame check failed: %s", exc)
+            return None
 
     def _capture_loop(self) -> None:
         interval = 1.0 / max(1, self.fps)
@@ -125,12 +152,23 @@ class EvidenceRecorder:
                 while not self._stop.is_set():
                     region = self.region_provider()
                     if region and region.get("width", 0) > 0 and region.get("height", 0) > 0:
-                        try:
-                            self._store(np.asarray(sct.grab(region)))
-                        except ScreenShotError as exc:
-                            log.warning("Screen grab failed: %s", exc)
+                        reason = self._blocked(region)
+                        if reason:  # the application is covered / gone: this frame is not evidence
+                            if reason != self.blocked_reason:
+                                log.warning("Recording paused - %s", reason)
+                            self.blocked_reason = self.last_blocked_reason = reason
+                            self.skipped_frames += 1
+                            self._skipped_seconds += interval
+                        else:
+                            if self.blocked_reason:
+                                log.info("Recording resumed - the application is visible again")
+                            self.blocked_reason = None
+                            try:
+                                self._store(np.asarray(sct.grab(region)))
+                            except ScreenShotError as exc:
+                                log.warning("Screen grab failed: %s", exc)
 
-                    if self.frame_count >= max_frames:
+                    if self.frame_count + self.skipped_frames >= max_frames:  # wall-clock limit, paused time included
                         log.warning("Reached max recording length (%ds) - stopping capture.", self.max_seconds)
                         break
 
@@ -167,6 +205,9 @@ class EvidenceRecorder:
         region = self.region_provider()
         if not region or region.get("width", 0) <= 0 or region.get("height", 0) <= 0:
             raise RuntimeError("Capture region is not visible on screen.")
+        reason = self._blocked(region)
+        if reason:
+            raise EvidenceBlocked(reason)
         with _mss_factory() as sct:
             frame = cv2.cvtColor(np.asarray(sct.grab(region)), cv2.COLOR_BGRA2BGR)
         name = filename or f"screenshot_{datetime.now():%Y%m%d_%H%M%S_%f}"[:-3]
@@ -177,15 +218,15 @@ class EvidenceRecorder:
         return path
 
     # ----------------------------------------------------------------- saving
-    def stop_and_save_gif(self, filename: Optional[str] = None) -> Path:
+    def stop_and_save_gif(self, filename: Optional[str] = None, progress: Optional[Progress] = None) -> Path:
         self.stop()
-        return self.save_gif(filename)
+        return self.save_gif(filename, progress)
 
-    def stop_and_save_mp4(self, filename: Optional[str] = None) -> Path:
+    def stop_and_save_mp4(self, filename: Optional[str] = None, progress: Optional[Progress] = None) -> Path:
         self.stop()
-        return self.save_mp4(filename)
+        return self.save_mp4(filename, progress)
 
-    def save_gif(self, filename: Optional[str] = None) -> Path:
+    def save_gif(self, filename: Optional[str] = None, progress: Optional[Progress] = None) -> Path:
         """Write the captured frames to an animated, looping GIF."""
         frames, (width, height) = self._snapshot()
 
@@ -198,8 +239,11 @@ class EvidenceRecorder:
             log.info("GIF downscaled to %dx%d to stay within %d MB", width, height, self.memory_budget_mb)
 
         stack = np.empty((len(frames), height, width, 3), dtype=np.uint8)
+        total_steps = len(frames) * 2  # decoding, then encoding (reported as one jump at the end)
         for i, data in enumerate(frames):
             stack[i] = cv2.cvtColor(self._decode(data, (width, height)), cv2.COLOR_BGR2RGB)
+            if progress:
+                progress(i + 1, total_steps)
 
         path = self._output_path(filename, ".gif")
         iio.imwrite(
@@ -211,10 +255,12 @@ class EvidenceRecorder:
             duration=self._frame_duration_ms(len(frames)),  # milliseconds per frame
             loop=0,
         )
+        if progress:
+            progress(total_steps, total_steps)
         log.info("Saved GIF evidence: %s (%d frames)", path, len(frames))
         return path
 
-    def save_mp4(self, filename: Optional[str] = None) -> Path:
+    def save_mp4(self, filename: Optional[str] = None, progress: Optional[Progress] = None) -> Path:
         """Write the captured frames to an MP4 (mp4v) - far smaller than GIF."""
         frames, size = self._snapshot()
         path = self._output_path(filename, ".mp4")
@@ -223,8 +269,10 @@ class EvidenceRecorder:
         if not writer.isOpened():
             raise RuntimeError(f"OpenCV could not open a video writer for {path}")
         try:
-            for data in frames:
+            for i, data in enumerate(frames):
                 writer.write(self._decode(data, size))
+                if progress:
+                    progress(i + 1, len(frames))
         finally:
             writer.release()
         log.info("Saved MP4 evidence: %s (%d frames)", path, len(frames))
@@ -238,6 +286,10 @@ class EvidenceRecorder:
             frames = list(self._frames)
             size = self._frame_size
         if not frames or size is None:
+            if self.skipped_frames:
+                raise EvidenceBlocked(
+                    f"Nothing was recorded: the application was never visible ({self.last_blocked_reason})."
+                )
             raise RuntimeError("No frames were captured - is the capture region on screen?")
         return frames, size
 
@@ -249,9 +301,12 @@ class EvidenceRecorder:
         return frame
 
     def _frame_duration_ms(self, count: int) -> int:
-        """Per-frame duration that makes playback match real (wall-clock) time."""
-        if count and self.elapsed > 0:
-            return max(20, round(1000 * self.elapsed / count))
+        """Per-frame duration that makes playback match real (wall-clock) time.
+
+        Time during which frames were skipped (application not visible) is left out."""
+        recorded = self.elapsed - self._skipped_seconds
+        if count and recorded > 0:
+            return max(20, round(1000 * recorded / count))
         return max(20, round(1000 / max(1, self.fps)))
 
     def _output_path(self, filename: Optional[str], suffix: str) -> Path:

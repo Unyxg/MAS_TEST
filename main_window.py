@@ -55,7 +55,7 @@ from PyQt6.QtWidgets import (
 from ado_test_api import AdoConfig, AdoTestClient, parse_run_link
 from bug_dialog import BugDialog
 from bug_report import BugReport
-from evidence_capture import EvidenceRecorder, Region
+from evidence_capture import EvidenceBlocked, EvidenceRecorder, Region
 from qa_session import FAILED, PASSED, UNSPECIFIED, EvidenceItem, TestPoint, TestSession
 from system_info import collect_environment, get_file_version
 from theme import STYLESHEET
@@ -137,6 +137,12 @@ def load_config(path: Path = CONFIG_PATH) -> dict[str, Any]:
 # ----------------------------------------------------------------------------
 # Background work helpers
 # ----------------------------------------------------------------------------
+class _ProgressSignal(QObject):
+    """Carries (done, total) from a worker thread to the GUI thread."""
+
+    changed = pyqtSignal(int, int)
+
+
 class _TaskSignals(QObject):
     succeeded = pyqtSignal(object)
     failed = pyqtSignal(str)
@@ -218,7 +224,12 @@ class MainWindow(QMainWindow):
             max_seconds=int(self.ev_cfg.get("max_seconds", 180)),
             jpeg_quality=int(self.ev_cfg.get("jpeg_quality", 90)),
             memory_budget_mb=int(self.ev_cfg.get("memory_budget_mb", 512)),
+            frame_check=self._capture_blocker,
         )
+        self._save_progress = _ProgressSignal(self)
+        self._save_progress.changed.connect(self._on_save_progress)
+        self._app_note: Optional[tuple[str, str]] = None  # shown instead of "Not running" (e.g. "Launch failed")
+        self._alive_checked_at = 0.0
 
         self.session: Optional[TestSession] = None
         self.session_published = False
@@ -341,8 +352,8 @@ class MainWindow(QMainWindow):
         self.evidence_panel.open_folder_requested.connect(self.open_evidence_folder)
         self.evidence_panel.relink_requested.connect(self.relink_evidence)
         self.evidence_panel.attach_existing_requested.connect(self.attach_to_published_run)
-        default_format = str(self.ev_cfg.get("format", "GIF")).upper()
-        self.evidence_panel.format_combo.setCurrentText(default_format if default_format in ("GIF", "MP4") else "GIF")
+        default_format = str(self.ev_cfg.get("format", "MP4")).upper()
+        self.evidence_panel.format_combo.setCurrentText(default_format if default_format in ("GIF", "MP4") else "MP4")
         self.evidence_panel.setMaximumHeight(180)
         self.publish_panel = PublishPanel()
         self.publish_panel.bug_requested.connect(lambda: self.open_bug_dialog())
@@ -575,7 +586,12 @@ class MainWindow(QMainWindow):
         elif has_window:
             self.app_state.set_state(f"Separate window · PID {wm.pid}{who}", "info")
         elif wm.pid is not None:
-            self.app_state.set_state("Starting…", "warn")
+            if self._finding_window:
+                self.app_state.set_state("Starting…", "warn")
+            else:
+                self.app_state.set_state(f"Running · window not placed · PID {wm.pid}{who}", "info")
+        elif self._app_note:
+            self.app_state.set_state(*self._app_note)
         else:
             self.app_state.set_state("Demo app" if self.demo else "Not running", "info" if self.demo else "idle")
 
@@ -643,6 +659,7 @@ class MainWindow(QMainWindow):
             if credentials is None:
                 return
 
+        self._app_note = None
         try:
             self.window_manager.launch(
                 self.exe_path,
@@ -664,9 +681,9 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Started PID {self.window_manager.pid} - not touching its window (Launch only)")
             self._update_controls()
             return
+        self._start_window_search(on_error=self._on_find_error)
         self.launch_btn.setEnabled(False)
         self._update_controls()
-        self._start_window_search(on_error=self._on_find_error)
 
     def _start_window_search(self, on_error: Callable[[str], None], tree_only: bool = False) -> None:
         """Look for the application's main window on a worker thread, then embed it in the current mode."""
@@ -695,6 +712,11 @@ class MainWindow(QMainWindow):
         )
 
     def _on_find_error(self, message: str) -> None:
+        wm = self.window_manager
+        if not wm.is_running:  # it never showed a window and is gone: the launch failed
+            wm.pid = None
+            self._app_note = ("Launch failed", "err")
+        self._update_controls()
         self._show_error(message)
 
     def _ask_elevation(self) -> Optional[str]:
@@ -856,6 +878,7 @@ class MainWindow(QMainWindow):
     def terminate_app(self) -> None:
         self._find_cancel.set()
         self.window_manager.terminate()
+        self._app_note = None
         self._update_controls()
 
     def _on_host_resized(self) -> None:
@@ -872,7 +895,10 @@ class MainWindow(QMainWindow):
         super().changeEvent(event)
         wm = self.window_manager
         if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
-            wm.raise_over_dashboard()
+            # After Windows has finished bringing the dashboard forward (doing it during the
+            # activation itself is undone a moment later - the application ended up behind).
+            QTimer.singleShot(0, self._keep_stacking)
+            QTimer.singleShot(150, self._keep_stacking)
         elif event.type() == QEvent.Type.WindowStateChange and wm.mode == "align" and wm.is_embedded:
             # An aligned application is an independent window: hide it with the dashboard, bring it back after.
             if self.isMinimized():
@@ -882,7 +908,22 @@ class MainWindow(QMainWindow):
                 wm.fit_to_host()
                 wm.raise_over_dashboard()
 
+    def _keep_stacking(self) -> None:
+        """Align: the application stays above the dashboard; Align/Dock: the dashboard's prompts stay above it."""
+        wm = self.window_manager
+        if not IS_WINDOWS or wm.mode not in ("align", "dock") or not wm.is_embedded:
+            return
+        prompts = [int(w.winId()) for w in QApplication.topLevelWidgets() if isinstance(w, QDialog) and w.isVisible()]
+        wm.keep_stacking(int(self.winId()), prompts)
+
+    def _capture_blocker(self, region: Region) -> Optional[str]:
+        """Why a capture of ``region`` would not show the application (None = it does). Any thread."""
+        if self.demo or not IS_WINDOWS:
+            return None  # the demo application is part of the dashboard itself
+        return self.window_manager.capture_blocker(region)
+
     def _keep_dashboard_usable(self) -> None:
+        self._keep_stacking()
         if self.window_manager.keep_dashboard_enabled():
             now = time.monotonic()
             if now - self._modal_logged_at > 10:
@@ -905,12 +946,27 @@ class MainWindow(QMainWindow):
             else:  # whatever else runs under the same name (a copy the tester started) is not ours
                 log.info("Application window was closed")
                 wm.pid = None
+                self._app_note = ("Application closed", "idle")
             self._update_controls()
+        elif wm.pid is not None and not wm.hwnd and not self._finding_window:
+            # Started, but no window is (or will be) placed: notice when it exits ("Launch only",
+            # a window that was never found, a popped-out window that closed). Every 2 s - a process scan.
+            now = time.monotonic()
+            if now - self._alive_checked_at > 2:
+                self._alive_checked_at = now
+                if not wm.is_running:
+                    log.info("The application has exited")
+                    wm.pid = None
+                    self._app_note = ("Application closed", "idle")
+                    self._update_controls()
         if self._saving_recording:
             pass  # being written; don't save it a second time
         elif self.recorder.is_recording:
             text = f"{int(self.recorder.elapsed // 60):02d}:{int(self.recorder.elapsed % 60):02d}"
-            self.rec_pill.set_state(f"● REC {text}", "rec")
+            paused = self.recorder.blocked_reason
+            # (kind stays "rec": a capture that stops by itself must still be saved)
+            self.rec_pill.set_state(f"⏸ REC {text} · application hidden" if paused else f"● REC {text}", "rec")
+            self.rec_pill.setToolTip(f"Not recording: {paused}" if paused else "")
             self.rec_pill.show()
             self.evidence_panel.set_recording(True, text)
         elif self._recording_awaits_save():
@@ -926,6 +982,7 @@ class MainWindow(QMainWindow):
         log.info("No further application window: %s", message)
         if not self.window_manager.is_running:
             self.window_manager.pid = None
+            self._app_note = ("Application closed", "idle")
         self._update_controls()
 
     # ===================================================== ADO: browse
@@ -1057,10 +1114,21 @@ class MainWindow(QMainWindow):
         number, path_ref = self._step_ref(step_index)
         try:
             path = self.recorder.screenshot(self._evidence_name(f"step{number}" if number else "shot"))
+        except EvidenceBlocked as exc:
+            self._warn_not_captured("Screenshot", str(exc))
+            return
         except Exception as exc:
             self._show_error(f"Screenshot failed: {exc}")
             return
         self._add_evidence(EvidenceItem(path, "screenshot", number, path_ref))
+
+    def _warn_not_captured(self, what: str, reason: str, parent: Optional[QWidget] = None) -> None:
+        log.warning("%s not saved: %s", what, reason)
+        QMessageBox.warning(
+            parent or self, APP_NAME,
+            f"{what} not saved - it would not show the application:\n{reason}.\n\n"
+            "Bring the application to the front (close or move what covers it) and try again.",
+        )
 
     def relink_evidence(self, item: EvidenceItem, step_index: Optional[int]) -> None:
         """Link a screenshot / recording to another step (or the whole test)."""
@@ -1145,6 +1213,10 @@ class MainWindow(QMainWindow):
             self.stop_recording()  # (a capture that stopped at its maximum length is saved, not discarded)
             return
         self._refresh_capture_region()
+        reason = self._capture_blocker(self._capture_region) if self._capture_region else None
+        if reason:
+            self._warn_not_captured("Recording", reason)
+            return
         try:
             self.recorder.start()
         except Exception as exc:
@@ -1168,12 +1240,28 @@ class MainWindow(QMainWindow):
         name = self._evidence_name("recording")
         number, action_path = self._recording_ref
         recorder = self.recorder
+        signal = self._save_progress.changed
+        last = [-1]
+
+        def progress(done: int, total: int) -> None:  # worker thread: only emit when the percentage moves
+            percent = 100 * done // max(1, total)
+            if percent != last[0]:
+                last[0] = percent
+                signal.emit(done, total)
 
         def save() -> EvidenceItem:
-            path = recorder.stop_and_save_mp4(name) if mp4 else recorder.stop_and_save_gif(name)
+            save_to = recorder.stop_and_save_mp4 if mp4 else recorder.stop_and_save_gif
+            path = save_to(name, progress)
+            if recorder.skipped_frames:
+                log.warning("%s: %.0f s left out while the application was not visible (%s)", path.name,
+                            recorder.skipped_frames / max(1, recorder.fps), recorder.last_blocked_reason)
             return EvidenceItem(path, "recording", number, action_path)
 
         return save
+
+    def _on_save_progress(self, done: int, total: int) -> None:
+        if self._saving_recording:
+            self.rec_pill.set_state(f"Saving… {100 * done // max(1, total)}%", "warn")
 
     def _end_saving_recording(self) -> None:
         self._saving_recording = False
@@ -1350,6 +1438,10 @@ class MainWindow(QMainWindow):
                     path = self.recorder.screenshot(self._evidence_name("bug"))
                     self._add_evidence(EvidenceItem(path, "screenshot"))
                     dialog.add_attachment(path)
+                except EvidenceBlocked as exc:
+                    dialog.show()
+                    self._warn_not_captured("Screenshot", str(exc), dialog)
+                    return
                 except Exception as exc:
                     log.error("Screenshot failed: %s", exc)
                 dialog.show()
