@@ -8,9 +8,9 @@ its native caption/borders so it looks like part of the dashboard.
 
 Three embedding modes are supported:
 
-* ``align`` (default) - nothing about the window is changed (frame, styles, owner
-  and parent stay as they are); it is only moved and sized over the host frame
-  and kept there. The least invasive mode: applications that build pages
+* ``align`` (default) - the window keeps its frame, styles and parent; it is
+  moved and sized over the host frame and *owned* by the dashboard, so Windows
+  keeps it above the dashboard and hides it while the dashboard is minimised. The least invasive mode: applications that build pages
   lazily (MAS's Options pages) draw correctly.
 * ``reparent`` - true child window via ``SetParent`` (what the brief asked for).
   Cross-process parent/child windows share an input queue, which some apps
@@ -475,7 +475,12 @@ class WindowManager:
 
         try:
             if mode == "align":
-                pass  # no style, owner or parent change at all: the window is only positioned (see fit_to_host)
+                # Frame, styles and parent stay as they are (changing them left MAS's Options pages empty).
+                # Only the owner is set: Windows then always keeps the application above the dashboard and
+                # hides it while the dashboard is minimised. Re-stacking it from outside was not enough -
+                # clicking the dashboard still buried it on testers' machines.
+                if owner_hwnd:
+                    self._saved.owner = _set_owner(hwnd, owner_hwnd)
             elif mode == "reparent":
                 # Per the SetParent docs: clear WS_POPUP and set WS_CHILD *before* re-parenting.
                 new_style = (style & ~_STRIP_STYLE) | win32con.WS_CHILD | win32con.WS_VISIBLE
@@ -871,17 +876,6 @@ class WindowManager:
             pass
         return changed
 
-    def set_minimised(self, minimised: bool) -> None:
-        """Align mode: minimise/restore the application together with the dashboard.
-
-        Minimising (rather than hiding) also takes the application's own dialogs along, since
-        Windows hides owned windows while their owner is minimised. Nothing is activated."""
-        if self.window_exists() and self._saved:
-            try:
-                win32gui.ShowWindow(self.hwnd, win32con.SW_SHOWMINNOACTIVE if minimised else win32con.SW_SHOWNOACTIVATE)
-            except pywintypes.error as exc:
-                log.debug("set_minimised failed: %s", exc)
-
     def focus(self) -> None:
         """Give keyboard focus to the embedded window."""
         if self.window_exists():
@@ -1020,17 +1014,6 @@ class WindowManager:
         return None
 
     # --------------------------------------------------------------- release
-    def raise_over_dashboard(self) -> None:
-        """Align mode: bring the application back above the dashboard (it is a separate top-level window)."""
-        if IS_WINDOWS and self.mode == "align" and self._saved and self.window_exists():
-            try:
-                win32gui.SetWindowPos(
-                    self.hwnd, win32con.HWND_TOP, 0, 0, 0, 0,
-                    win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE,
-                )
-            except pywintypes.error:
-                pass
-
     def release(self) -> None:
         """Un-embed the window and restore its original parent/styles/position."""
         if not IS_WINDOWS or self._saved is None:
@@ -1045,7 +1028,7 @@ class WindowManager:
                     win32gui.ShowWindow(saved.hwnd, win32con.SW_SHOWNOACTIVATE)
                 if self.mode == "reparent":
                     win32gui.SetParent(saved.hwnd, 0)
-                elif self.mode == "dock":
+                elif self.mode in ("dock", "align"):
                     _set_owner(saved.hwnd, saved.owner)
                 if self.mode != "align":
                     self._restore_styles()

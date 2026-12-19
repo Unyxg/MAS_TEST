@@ -145,9 +145,10 @@ def main() -> int:
 
         select_mode("align")  # re-embeds: must leave the window's styles, owner and parent alone
         pump(app, 1.0)
-        check("align: frame, owner and parent untouched",
+        check("align: frame and parent untouched, owned by the dashboard",
               bool(win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE) & win32con.WS_CAPTION)
-              and win32gui.GetParent(hwnd) == 0 and win32gui.GetWindow(hwnd, win32con.GW_OWNER) == 0)
+              and not win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE) & win32con.WS_CHILD
+              and win32gui.GetWindow(hwnd, win32con.GW_OWNER) == int(window.winId()))
         x, y = win32gui.ClientToScreen(host, (0, 0))
         wl, wt, wr, wb = win32gui.GetWindowRect(hwnd)
         hl, ht, hr, hb = win32gui.GetClientRect(host)
@@ -185,7 +186,7 @@ def main() -> int:
         pump(app, 0.3)
         window.showMinimized()
         pump(app, 1.0)
-        check("align: minimised with the dashboard", bool(win32gui.IsIconic(hwnd)))
+        check("align: hidden while the dashboard is minimised", not win32gui.IsWindowVisible(hwnd))
         window.showNormal()
         pump(app, 1.0)
         x, y = win32gui.ClientToScreen(host, (0, 0))

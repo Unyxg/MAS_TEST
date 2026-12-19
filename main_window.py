@@ -856,8 +856,6 @@ class MainWindow(QMainWindow):
                 mode=self.embed_mode,
                 owner_hwnd=int(self.winId()),
             )
-            if self.isMinimized() and self.embed_mode == "align":
-                self.window_manager.set_minimised(True)  # placed now, shown when the dashboard is restored
         except EmbedError as exc:
             self._show_error(str(exc))
         except Exception as exc:  # e.g. the window closed while it was being embedded
@@ -956,14 +954,11 @@ class MainWindow(QMainWindow):
             # activation itself is undone a moment later - the application ended up behind).
             QTimer.singleShot(0, self._keep_stacking)
             QTimer.singleShot(150, self._keep_stacking)
-        elif event.type() == QEvent.Type.WindowStateChange and wm.mode == "align" and wm.is_embedded:
-            # An aligned application is an independent window: hide it with the dashboard, bring it back after.
-            if self.isMinimized():
-                wm.set_minimised(True)
-            else:
-                wm.set_minimised(False)
-                wm.fit_to_host()
-                wm.raise_over_dashboard()
+        elif (event.type() == QEvent.Type.WindowStateChange and wm.mode == "align" and wm.is_embedded
+              and not self.isMinimized()):
+            # Owned by the dashboard, the application is hidden and shown with it by Windows; after a
+            # restore / maximise it only has to be fitted to the panel again.
+            wm.fit_to_host()
 
     def _keep_stacking(self) -> None:
         """Align: the application stays above the dashboard; Align/Dock: the dashboard's prompts stay above it."""
